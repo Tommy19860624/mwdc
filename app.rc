@@ -1,0 +1,37 @@
+// 说明：这里刻意不 #include <windows.h>，改为全部写数值常量，
+// 这样 rc.exe 不依赖 Windows SDK 的头文件搜索路径（否则会 RC1015 找不到 windows.h）。
+//
+// 窗口类图标：gpui 注册窗口类时用 LoadImageW(模块, PCWSTR(1)) 取 1 号图标资源，
+// 这里就把用户设计的 MWDC logo 编成 1 号资源，任务栏 / Alt+Tab / exe 图标一次到位。
+
+1 ICON "assets\\app.ico"
+
+// VS_VERSION_INFO 在 verrsrc.h 里就是 1
+1 VERSIONINFO
+FILEVERSION 4,0,0,0
+PRODUCTVERSION 4,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "MWDC"
+            VALUE "FileDescription", "MWDC - My Work Disk Control"
+            VALUE "FileVersion", "4.0.0.0"
+            VALUE "InternalName", "mwdc"
+            VALUE "LegalCopyright", "MWDC"
+            VALUE "OriginalFilename", "mwdc.exe"
+            VALUE "ProductName", "MWDC - My Work Disk Control"
+            VALUE "ProductVersion", "4.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

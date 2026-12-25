@@ -1,0 +1,19 @@
+# Rust
+/target/
+/build/
+D:/mwdc4-target/
+*.res
+*.pdb
+*.log
+
+# 本机专用配置（含本机绝对路径，不进仓库）
+/.cargo/config.toml
+/.vscode/
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# 编辑器
+.idea/
+*.user

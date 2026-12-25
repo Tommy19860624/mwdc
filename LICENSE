@@ -1,0 +1,26 @@
+MWDC License
+Copyright (c) 2025-2026 Yangming <ym_aspnet@outlook.com>
+All rights reserved.
+
+This is NOT an open-source license. The source code is published for reading,
+learning and issue reporting only.
+
+1. 允许 / Permitted
+
+   - 阅读、学习、fork 本仓库用于个人非商业研究。
+   - 在本仓库提 Issue、提 Pull Request。
+   - 从 Releases 下载可执行程序，在任意台数的 Windows 设备上用于个人或
+     单位内部的文件管理工作（正式使用需按程序内提示获取授权码）。
+
+2. 禁止 / Not permitted
+
+   - 将本项目的源码、编译产物或改编版本用于商业分发、销售、租赁、捆绑销售。
+   - 重新打包、改名后对外发布，或作为其它产品的一部分提供下载。
+   - 移除或绕过程序中的授权校验、版权声明、版本信息。
+
+3. 免责声明 / Disclaimer
+
+   本软件按“现状”提供，不附带任何明示或暗示的担保。因使用本软件导致的
+   数据丢失、业务中断或其它损失，作者不承担责任。
+
+如需商业授权、二次开发授权或定制，请联系 ym_aspnet@outlook.com。

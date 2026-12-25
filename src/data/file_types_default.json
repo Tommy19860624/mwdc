@@ -1,0 +1,270 @@
+{
+  "version": 2,
+  "types": [
+    {
+      "code": "word",
+      "name": "Word 文档",
+      "extensions": [
+        "doc",
+        "docx",
+        "docm",
+        "dotx",
+        "wps",
+        "rtf"
+      ],
+      "icon": "file-word",
+      "preview": false
+    },
+    {
+      "code": "excel",
+      "name": "Excel 表格",
+      "extensions": [
+        "xls",
+        "xlsx",
+        "xlsm",
+        "csv",
+        "et"
+      ],
+      "icon": "file-excel",
+      "preview": false
+    },
+    {
+      "code": "powerpoint",
+      "name": "PowerPoint 演示",
+      "extensions": [
+        "ppt",
+        "pptx",
+        "pptm",
+        "dps"
+      ],
+      "icon": "file-ppt",
+      "preview": false
+    },
+    {
+      "code": "pdf",
+      "name": "PDF 文档",
+      "extensions": [
+        "pdf"
+      ],
+      "icon": "file-pdf",
+      "preview": true
+    },
+    {
+      "code": "document",
+      "name": "文本文件",
+      "extensions": [
+        "txt",
+        "md",
+        "log",
+        "ini",
+        "cfg"
+      ],
+      "icon": "file-text",
+      "preview": true
+    },
+    {
+      "code": "image",
+      "name": "图片",
+      "extensions": [
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "bmp",
+        "webp",
+        "tif",
+        "tiff",
+        "ico",
+        "heic"
+      ],
+      "icon": "file-image",
+      "preview": true
+    },
+    {
+      "code": "video",
+      "name": "视频",
+      "extensions": [
+        "mp4",
+        "m4v",
+        "avi",
+        "mkv",
+        "mov",
+        "wmv",
+        "flv",
+        "rmvb",
+        "rm",
+        "mts",
+        "m2ts",
+        "webm",
+        "mpg",
+        "mpeg",
+        "3gp",
+        "vob",
+        "asf",
+        "f4v",
+        "ogv"
+      ],
+      "icon": "file-video",
+      "preview": false
+    },
+    {
+      "code": "audio",
+      "name": "音频",
+      "extensions": [
+        "mp3",
+        "wav",
+        "flac",
+        "aac",
+        "m4a",
+        "wma",
+        "ogg",
+        "opus",
+        "amr"
+      ],
+      "icon": "file-audio",
+      "preview": false
+    },
+    {
+      "code": "drawing",
+      "name": "工程图纸",
+      "extensions": [
+        "dwg",
+        "dxf",
+        "dwf",
+        "step",
+        "stp",
+        "igs",
+        "iges",
+        "prt",
+        "sldprt",
+        "sldasm",
+        "catpart",
+        "catproduct",
+        "x_t",
+        "x_b",
+        "stl",
+        "3mf"
+      ],
+      "icon": "file-drawing",
+      "preview": false
+    },
+    {
+      "code": "design",
+      "name": "设计创作",
+      "extensions": [
+        "psd",
+        "psb",
+        "ai",
+        "cdr",
+        "eps",
+        "sketch",
+        "fig",
+        "xmind",
+        "emmx",
+        "drawio",
+        "vsdx",
+        "vsd"
+      ],
+      "icon": "file-design",
+      "preview": false
+    },
+    {
+      "code": "code",
+      "name": "代码文件",
+      "extensions": [
+        "cs",
+        "js",
+        "ts",
+        "vue",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "py",
+        "rs",
+        "java",
+        "go",
+        "c",
+        "cpp",
+        "h",
+        "php",
+        "csproj",
+        "sln"
+      ],
+      "icon": "file-code",
+      "preview": false
+    },
+    {
+      "code": "data",
+      "name": "数据文件",
+      "extensions": [
+        "db",
+        "sqlite",
+        "mdb",
+        "accdb",
+        "json",
+        "xml",
+        "yaml",
+        "yml",
+        "sql",
+        "bak",
+        "dat"
+      ],
+      "icon": "file-data",
+      "preview": false
+    },
+    {
+      "code": "archive",
+      "name": "压缩包",
+      "extensions": [
+        "zip",
+        "rar",
+        "7z",
+        "tar",
+        "gz",
+        "bz2",
+        "xz"
+      ],
+      "icon": "file-zip",
+      "preview": false
+    },
+    {
+      "code": "program",
+      "name": "可执行程序",
+      "extensions": [
+        "exe",
+        "msi",
+        "msix",
+        "dll",
+        "bat",
+        "cmd"
+      ],
+      "icon": "file-exe",
+      "preview": false
+    },
+    {
+      "code": "shortcut",
+      "name": "快捷方式",
+      "extensions": [
+        "lnk",
+        "url"
+      ],
+      "icon": "file-link",
+      "preview": false
+    },
+    {
+      "code": "other",
+      "name": "其他",
+      "extensions": [],
+      "icon": "file",
+      "preview": false
+    },
+    {
+      "code": "folder",
+      "name": "文件夹",
+      "extensions": [],
+      "icon": "folder",
+      "preview": false
+    }
+  ]
+}

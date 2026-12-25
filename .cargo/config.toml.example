@@ -1,0 +1,5 @@
+# 把这个文件复制成同目录下的 config.toml 即可生效（config.toml 已被 .gitignore 排除）。
+# 目标目录放在仓库根的 build\ 上：Windows 的 link.exe 有 260 字符上限，
+# 工程路径本身较深，默认 target 目录会直接把链接器撑爆（LNK1104）。
+[build]
+target-dir = "build"
