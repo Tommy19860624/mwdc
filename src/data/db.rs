@@ -1249,6 +1249,30 @@ pub fn remove_files_from_category(path: &str, ids: &[i64], category: &str) -> Re
     Ok(removed)
 }
 
+/// 某个文件当前归属的分类（id + 名称，按分类顺序）。
+/// 右键菜单靠它决定要不要给出「从「X」中移除」——只进不出会让分类变成单向漏斗。
+pub fn file_categories(path: &str, file_id: i64) -> Result<Vec<(String, String)>, String> {
+    let conn = connect(path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.Id, c.Name FROM File_Category_Relation r
+               JOIN File_Category c ON c.Id = r.CategoryId
+              WHERE r.FileId = ?1
+              ORDER BY c.SortOrder, c.Name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![file_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
 /// 分类下的文件列表。
 pub fn category_files(
     path: &str,

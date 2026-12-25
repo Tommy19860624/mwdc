@@ -835,6 +835,12 @@ pub fn remove_files_from_category(ids: Vec<i64>, category: String, state: &AppSt
     db::remove_files_from_category(&state.db_path, &ids, &category)
 }
 
+/// 某个文件当前归属的分类（id + 名称）。
+/// 右键菜单据此列出「从「X」中移除」，与「加入到分类」成对出现。
+pub fn categories_of_file(file_id: i64, state: &AppState) -> Vec<(String, String)> {
+    db::file_categories(&state.db_path, file_id).unwrap_or_default()
+}
+
 pub fn get_category_files(
     id: String,
     keyword: String,

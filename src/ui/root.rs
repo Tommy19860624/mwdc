@@ -115,6 +115,9 @@ pub struct RootView {
     custom_input: Entity<TextInput>,
     custom_sub: Option<gpui::Subscription>,
 
+    /// 添加软件对话框两个输入框的回车订阅（回车 = 点「添加并加入扫描范围」）
+    software_subs: Vec<gpui::Subscription>,
+
     /// 图片缩略图缓存：id → 已解码的 Image
     thumbs: HashMap<i64, Arc<gpui::Image>>,
 
@@ -196,6 +199,9 @@ pub enum MenuAction {
     MoveTo,
     CopyTo,
     AddToCategory,
+    /// 打开「从分类中移除」选择框：只解除归属关系，不碰磁盘文件。
+    /// 不按分类逐条铺进右键菜单——分类可能有上万个，菜单不能跟着分类数线性膨胀。
+    RemoveFromCategories,
     Rename,
     Delete,
     RefreshFile,
@@ -297,6 +303,19 @@ enum Dialog {
         id: i64,
         name: String,
     },
+    /// 从分类中移除：列表按该文件"当前实际归属"生成，与分类总数无关。
+    /// owned 是打开对话框那一刻的快照，每移除一项就重新取一次。
+    RemoveFromCategory {
+        id: i64,
+        name: String,
+        owned: Vec<(String, String)>,
+    },
+    /// 手动添加一条软件来源：软件名称 + 文件存储目录（设计文档 9.6）
+    AddSoftware {
+        name_input: Entity<TextInput>,
+        path_input: Entity<TextInput>,
+        error: Option<String>,
+    },
 }
 
 impl Dialog {
@@ -310,6 +329,8 @@ impl Dialog {
             Dialog::RenameCategory { .. } => "重命名分类",
             Dialog::Hotkey { .. } => "修改快速搜索快捷键",
             Dialog::AddToCategory { .. } => "加入分类",
+            Dialog::RemoveFromCategory { .. } => "从分类中移除",
+            Dialog::AddSoftware { .. } => "添加软件来源",
         }
     }
 
@@ -464,6 +485,7 @@ impl RootView {
             organize_type: "all".to_string(),
             custom_input: cx.new(|cx| TextInput::new("输入后缀，如 sqlite、heic（逗号分隔可一次加多个）", cx)),
             custom_sub: None,
+            software_subs: Vec::new(),
             thumbs: HashMap::new(),
             // 编译期把 logo 打进 exe（不依赖运行时资源文件）
             logo: Arc::new(gpui::Image::from_bytes(
@@ -1639,6 +1661,12 @@ impl RootView {
         if !self.categories.is_empty() {
             items.push(("加入到分类…".into(), MenuAction::AddToCategory));
         }
+        // 「加入分类」必须有对称的出口，否则分类只进不出，只能靠删分类解套。
+        // 这里只放一条入口、把选择交给对话框：分类数量没有上限，菜单项不能随分类数增长
+        // （曾经按归属逐条枚举"从「X」中移除"，分类一多菜单就撑爆）。
+        if !services::categories_of_file(item.id, &self.state).is_empty() {
+            items.push(("从分类中移除…".into(), MenuAction::RemoveFromCategories));
+        }
         items.push(("重命名".into(), MenuAction::Rename));
         items.push(("刷新此文件信息".into(), MenuAction::RefreshFile));
         items.push(("删除到回收站".into(), MenuAction::Delete));
@@ -1748,6 +1776,20 @@ impl RootView {
                     name: item.file_name.clone(),
                 });
             }
+            MenuAction::RemoveFromCategories => {
+                let owned = services::categories_of_file(id, &self.state);
+                if owned.is_empty() {
+                    self.toast = Some(("该文件不在任何分类里".into(), Instant::now()));
+                } else {
+                    self.dialog = Some(Dialog::RemoveFromCategory {
+                        id,
+                        name: item.file_name.clone(),
+                        owned,
+                    });
+                }
+                cx.notify();
+                return;
+            }
             MenuAction::MoveTo | MenuAction::CopyTo => {
                 let moving = matches!(action, MenuAction::MoveTo);
                 self.transfer_to_picked_dir(vec![id], moving, cx);
@@ -1774,7 +1816,6 @@ impl RootView {
                 }
             }
             MenuAction::RenameCategory(_) | MenuAction::DeleteCategory(_) | MenuAction::RemoveRoot(_) => {}
-            MenuAction::MoveTo | MenuAction::CopyTo => {}
         }
         cx.notify();
     }
@@ -1883,6 +1924,82 @@ impl RootView {
         });
         self.focus_entity(&input, window, cx);
         cx.notify();
+    }
+
+    /// 添加软件来源：只问两件事——软件叫什么、它的文件存在哪个磁盘目录。
+    /// 软件安装在哪不问（装在哪不影响能不能看到文件），后端也不存安装路径。
+    fn open_add_software_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_input = cx.new(|cx| TextInput::new("软件名称，例如：钉钉", cx));
+        let path_input = cx.new(|cx| TextInput::new("文件存储目录，例如 D:\\DingTalk", cx));
+        // 两个输入框里回车都等于点「添加并加入扫描范围」：鼠标点按钮在 gpui 0.3 的
+        // 遮罩层下容易丢命中，键盘这条路要保证通
+        self.software_subs.clear();
+        for entity in [&name_input, &path_input] {
+            let sub = cx.subscribe(entity, |this, _input, _event: &InputSubmitted, cx| {
+                this.submit_add_software(cx)
+            });
+            self.software_subs.push(sub);
+        }
+        self.dialog = Some(Dialog::AddSoftware {
+            name_input: name_input.clone(),
+            path_input,
+            error: None,
+        });
+        self.focus_entity(&name_input, window, cx);
+        cx.notify();
+    }
+
+    /// 提交「添加软件来源」：成功关框、失败留在框里显示原因。不依赖 Window，
+    /// 因为按钮点击（有 window）和输入框回车（没有 window）两条路都走这里。
+    fn submit_add_software(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::AddSoftware {
+            name_input,
+            path_input,
+            ..
+        }) = &self.dialog
+        else {
+            return;
+        };
+        let name = name_input.read(cx).value().trim().to_string();
+        let path = path_input.read(cx).value().trim().to_string();
+        let (name_input, path_input) = (name_input.clone(), path_input.clone());
+        match services::add_software_source(name.clone(), path, &self.state) {
+            Ok(list) => {
+                self.sources = list;
+                self.dialog = None;
+                self.toast = Some((
+                    format!("已添加软件来源「{name}」，目录已加入扫描范围"),
+                    Instant::now(),
+                ));
+                self.refresh_meta(cx);
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::AddSoftware {
+                    name_input,
+                    path_input,
+                    error: Some(e),
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// 添加软件对话框里点「选择文件夹…」：走系统原生目录选择框，选完写回路径输入框。
+    fn pick_software_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match services::pick_directory() {
+            Ok(Some(path)) => {
+                if let Some(Dialog::AddSoftware { path_input, .. }) = &self.dialog {
+                    let input = path_input.clone();
+                    input.update(cx, |input, cx| input.set_value(path, window, cx));
+                }
+                cx.notify();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.toast = Some((format!("选择目录失败：{e}"), Instant::now()));
+                cx.notify();
+            }
+        }
     }
 
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
@@ -2054,6 +2171,13 @@ impl RootView {
                 // 这里只在选择具体分类后才会进到 confirm，实际选择走 pick_category
                 let _ = id;
             }
+            Dialog::RemoveFromCategory { .. } => {
+                // 同上：实际动作发生在点某一行（或"全部移出"）时
+            }
+            Dialog::AddSoftware { .. } => {
+                // 实际动作在 submit_add_software 里：按钮点和输入框回车共用同一段
+                self.submit_add_software(cx);
+            }
         }
         let _ = window;
         cx.notify();
@@ -2065,7 +2189,126 @@ impl RootView {
             Err(e) => self.toast = Some((format!("加入分类失败：{e}"), Instant::now())),
         }
         self.dialog = None;
+        self.after_category_change(cx);
+    }
+
+    /// 把一个文件从指定分类里移除：只解除归属（File_Category_Relation 一行），
+    /// 索引记录与磁盘文件都不动，所以不需要二次确认，直接做 + 提示即可。
+    fn remove_from_category(
+        &mut self,
+        file_id: i64,
+        category: String,
+        category_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        match services::remove_files_from_category(vec![file_id], category, &self.state) {
+            Ok(n) if n > 0 => self.toast = Some((
+                format!("已从「{category_name}」移除，文件本身没动"),
+                Instant::now(),
+            )),
+            Ok(_) => self.toast = Some((
+                format!("这份文件本来就不在「{category_name}」里"),
+                Instant::now(),
+            )),
+            Err(e) => {
+                self.toast = Some((format!("移除失败：{e}"), Instant::now()));
+                cx.notify();
+                return;
+            }
+        }
+        self.after_category_change(cx);
+    }
+
+    /// 对话框里的"移出某一个分类"：不关对话框，移除后按最新归属重生成列表，
+    /// 移空了才关。这样一次能连着清掉好几个分类，不用反复右键。
+    fn remove_in_category_dialog(
+        &mut self,
+        file_id: i64,
+        category: String,
+        category_name: String,
+        file_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        match services::remove_files_from_category(vec![file_id], category, &self.state) {
+            Ok(n) if n > 0 => self.toast = Some((
+                format!("已从「{category_name}」移除，文件本身没动"),
+                Instant::now(),
+            )),
+            Ok(_) => self.toast = Some((
+                format!("这份文件本来就不在「{category_name}」里"),
+                Instant::now(),
+            )),
+            Err(e) => {
+                self.toast = Some((format!("移除失败：{e}"), Instant::now()));
+                cx.notify();
+                return;
+            }
+        }
+        let owned = services::categories_of_file(file_id, &self.state);
+        if owned.is_empty() {
+            self.dialog = None;
+        } else {
+            self.dialog = Some(Dialog::RemoveFromCategory {
+                id: file_id,
+                name: file_name,
+                owned,
+            });
+        }
+        // 这里不走 after_category_change：它会把 selected_id 清掉，
+        // 而对话框在多次移除之间要保持同一个 file_id。
         self.refresh_meta(cx);
+        self.reload(cx);
+        if self.detail.as_ref().map(|d| d.id) == Some(file_id) {
+            match services::get_file_detail(file_id, &self.state).ok().flatten() {
+                Some(info) => self.detail = Some(info),
+                None => {
+                    self.detail = None;
+                    self.detail_visible = false;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 一次性把该文件从它所属的全部分类里移出（对话框里的"全部移出"）。
+    fn clear_categories_of_file(&mut self, file_id: i64, file_name: String, cx: &mut Context<Self>) {
+        let all = services::categories_of_file(file_id, &self.state);
+        if all.is_empty() {
+            self.dialog = None;
+            self.toast = Some(("该文件不在任何分类里".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        let mut done = 0usize;
+        let mut failed: Option<String> = None;
+        for (cid, _) in &all {
+            match services::remove_files_from_category(vec![file_id], cid.clone(), &self.state) {
+                Ok(n) => done += n,
+                Err(e) => failed = Some(e),
+            }
+        }
+        self.dialog = None;
+        match failed {
+            None => {
+                self.toast = Some((
+                    format!("把「{file_name}」从 {done} 个分类里移出了，文件本身没动"),
+                    Instant::now(),
+                ))
+            }
+            Some(e) => self.toast = Some((format!("部分移除失败：{e}"), Instant::now())),
+        }
+        self.after_category_change(cx);
+    }
+
+    /// 分类归属变了之后：分类计数、当前列表（可能就在这个分类页里）、详情抽屉都要跟上。
+    /// 抽屉里显示的文件如果已经不在当前分类，留着就是个自相矛盾的面板，直接收起。
+    fn after_category_change(&mut self, cx: &mut Context<Self>) {
+        self.refresh_meta(cx);
+        self.reload(cx);
+        self.detail = None;
+        self.detail_visible = false;
+        self.selected_id = None;
+        cx.notify();
     }
 
     fn refresh_current(&mut self, cx: &mut Context<Self>) {
@@ -2222,7 +2465,7 @@ impl RootView {
             Entry::Type(_) => "按文件类型筛选".into(),
             Entry::Folder(p) | Entry::Drive(p) => p.clone(),
             Entry::Software(_) => "该软件的文件存储目录".into(),
-            Entry::Category(_) => "自定义分类下的文件".into(),
+            Entry::Category(_) => "右键某个文件可选「从本分类中移除」，只解除归类，不动磁盘文件".into(),
             Entry::OrganizeDuplicates => "内容一致或版本迭代的文件组".into(),
             Entry::OrganizeVersions => "同名不同版本的文件".into(),
             Entry::Settings(_) => "每项配置各自独立成页".into(),
@@ -3171,6 +3414,16 @@ impl RootView {
                                     }),
                                 ))
                             })
+                            .when(self.activity == Activity::Software, |el| {
+                                el.child(add_icon_button(
+                                    "add-software-source",
+                                    "添加软件来源",
+                                    theme,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_add_software_dialog(window, cx)
+                                    }),
+                                ))
+                            })
                             .when(self.activity == Activity::Organize, |el| {
                                 // 搜索框跟着标题走：只按文件名过滤下面的组清单
                                 el.child(
@@ -3741,6 +3994,19 @@ impl RootView {
                             .into_any_element()
                     } else {
                         div().into_any_element()
+                    })
+                    // 软件注册页：就地一个「添加软件」，对应侧栏标题后面的「+」
+                    .when(self.activity == Activity::Software, |el| {
+                        el.child(widgets::tool_button_icon(
+                            icons::g::ADD,
+                            "添加软件",
+                            theme,
+                            false,
+                            true,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_add_software_dialog(window, cx)
+                            }),
+                        ))
                     })
                     // 视图切换 / 刷新 / 扫描：从原顶栏下沉到这里（顶栏留给导航+搜索+窗口按钮）
                     .child(self.render_view_tools(cx)),
@@ -5412,20 +5678,56 @@ impl RootView {
                 },
                 theme,
             ))
-            .child(widgets::kv_row(
-                "分类",
-                if detail.categories.is_empty() {
-                    "—".to_string()
-                } else {
-                    detail
-                        .categories
-                        .iter()
-                        .map(|c| c.name.clone())
-                        .collect::<Vec<_>>()
-                        .join("、")
-                },
-                theme,
-            ));
+            .child(widgets::section_label("分类", theme));
+
+        // 分类归属：一个分类一枚 chip，右侧 × 直接解除归属（只删关系行，不动索引与磁盘文件）。
+        // 「加入分类」的入口在右键菜单，这里给出对称的出口，不必再摸到右键去。
+        let mut cat_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .pb(px(2.0));
+        if detail.categories.is_empty() {
+            cat_row = cat_row.child(
+                div()
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_4)
+                    .child("未归入任何分类 · 右键文件可「加入到分类…」"),
+            );
+        } else {
+            let file_id = detail.id;
+            for cat in detail.categories.clone() {
+                let cid = cat.id.clone();
+                let cname = cat.name.clone();
+                let tip = format!("点一下从「{cname}」中移除（只解除归类，不删文件）");
+                let hover_bg = theme.surface_hover;
+                // 整枚 chip 就是按钮：18px 的 × 单点太小，命中区做成整块更像 Win11 的 tag。
+                cat_row = cat_row.child(
+                    div()
+                        .id(SharedString::from(format!("detail-cat-{cid}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .h(px(font::s(22.0)))
+                        .pl(px(8.0))
+                        .pr(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(theme.surface_3)
+                        .text_size(font::tsize(font::CAPTION))
+                        .text_color(theme.text_2)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .tooltip(widgets::tip(tip.clone(), theme))
+                        .child(cname.clone())
+                        .child(icons::icon(icons::g::CLOSE, 11.0, theme.text_3))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_from_category(file_id, cid.clone(), cname.clone(), cx)
+                        })),
+                );
+            }
+        }
+        scroll = scroll.child(cat_row);
 
         scroll = scroll.child(div().h(px(6.0)));
 
@@ -6282,6 +6584,50 @@ impl RootView {
                 .into_any_element()
         } else if section == "sources" {
             let mut rows: Vec<AnyElement> = Vec::new();
+            // 手动添加：只要软件名称 + 存放文件的磁盘目录（装在哪不问）。
+            // 原来后端有 add_software_source，界面却没有入口，等于只能看不能加。
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.line_soft)
+                    .child(icons::icon(icons::g::ADD, 15.0, theme.text_3))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(font::tsize(font::BODY))
+                                    .text_color(theme.text_1)
+                                    .child("手动添加软件来源"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(font::tsize(font::CAPTION))
+                                    .text_color(theme.text_4)
+                                    .child("填软件名称与它存放文件的磁盘目录；保存后该目录加入扫描范围并立即建索引，磁盘上的文件不会被改动"),
+                            ),
+                    )
+                    .child(widgets::tool_button_icon(
+                        icons::g::ADD,
+                        "添加软件",
+                        theme,
+                        false,
+                        true,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_add_software_dialog(window, cx)
+                        }),
+                    ))
+                    .into_any_element(),
+            );
             if self.sources.is_empty() {
                 rows.push(
                     div()
@@ -6360,6 +6706,36 @@ impl RootView {
                                         }
                                         Err(e) => {
                                             this.toast = Some((e, Instant::now()));
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }),
+                        ))
+                        // 移除：只删这条来源配置与它自动挂的扫描范围，磁盘文件不动
+                        .child(widgets::tool_button_icon(
+                            icons::g::REMOVE,
+                            "移除",
+                            theme,
+                            false,
+                            true,
+                            cx.listener({
+                                let code = code.clone();
+                                move |this, _, _, cx| {
+                                    match services::remove_software_source(code.clone(), &this.state)
+                                    {
+                                        Ok(list) => {
+                                            this.sources = list;
+                                            this.toast = Some((
+                                                "已移除该软件来源（只删配置与扫描范围，磁盘文件未动）"
+                                                    .into(),
+                                                Instant::now(),
+                                            ));
+                                            this.refresh_meta(cx);
+                                        }
+                                        Err(e) => {
+                                            this.toast =
+                                                Some((format!("移除失败：{e}"), Instant::now()));
                                             cx.notify();
                                         }
                                     }
@@ -7147,6 +7523,7 @@ impl RootView {
                 MenuAction::CopyPath | MenuAction::CopyTo => icons::g::COPY,
                 MenuAction::MoveTo => icons::g::FOLDER,
                 MenuAction::AddToCategory => icons::g::TAG,
+                MenuAction::RemoveFromCategories => icons::g::REMOVE,
                 MenuAction::Rename | MenuAction::RenameCategory(_) => icons::g::EDIT,
                 MenuAction::RefreshFile => icons::g::REFRESH,
                 MenuAction::Delete | MenuAction::DeleteCategory(_) | MenuAction::RemoveRoot(_) => {
@@ -7309,11 +7686,34 @@ impl RootView {
                 match event.keystroke.key.as_str() {
                     "escape" => this.close_dialog(cx),
                     "enter" => this.confirm_dialog(window, cx),
+                    // 添加软件对话框有两个输入框：TextInput 不转发 Tab，这里手工在两个框之间换焦点，
+                    // 否则用户填完名称后点第二个框拿不到焦点（输入会继续落回名称框）
+                    "tab" => {
+                        let mut target = None;
+                        if let Some(Dialog::AddSoftware {
+                            name_input,
+                            path_input,
+                            ..
+                        }) = &this.dialog
+                        {
+                            let to_path = name_input.read(cx).focus_handle(cx).is_focused(window);
+                            target = Some(if to_path {
+                                path_input.clone()
+                            } else {
+                                name_input.clone()
+                            });
+                        }
+                        if let Some(entity) = target {
+                            this.focus_entity(&entity, window, cx);
+                        }
+                    }
                     _ => {}
                 }
             }))
-            // 面板自己不能再 stop_propagation：那样面板里的按钮拿不到 click（gpui 0.3），
-            // 表现就是"对话框里的删除/确定点了没反应"。改成遮罩按面板矩形判定内外。
+            // 面板吃掉 mouse_down 的冒泡：遮罩靠这个判断"点在面板里"，不再自己算坐标
+            // （旧写法拿 prepaint 的 panel bounds 和点击位置比，坐标系不一致，结果面板里
+            // 每一次按下都被当成点在外面、先把对话框关掉了，看起来就是"按钮点了没反应"）
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             ;
 
         panel = panel.child(
@@ -7419,15 +7819,18 @@ impl RootView {
                         .text_color(theme.text_3)
                         .child(format!("把「{name}」加入哪个分类？")),
                 );
-                let mut list = div().flex().flex_col().gap(px(4.0));
-                for category in &self.categories {
+                // 每行都直接挂到面板上（不套 flex 容器）：遮罩层下只有面板直属的可交互
+                // 元素能稳定拿到命中框，套一层容器后点击会落到遮罩上（点了没反应）。
+                let total = self.categories.len();
+                let shown = total.min(10);
+                for category in self.categories.iter().take(shown) {
                     let category_id = category.id.clone();
                     let file_id = *id;
                     let label = category.name.clone();
                     let count = category.file_count;
-                    list = list.child(
+                    let cid_for_click = category_id.clone();
+                    panel = panel.child(
                         div()
-                            .id(SharedString::from(format!("pick-{category_id}")))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
@@ -7440,7 +7843,7 @@ impl RootView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(theme.surface_hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_category(file_id, category_id.clone(), cx)
+                                this.pick_category(file_id, cid_for_click.clone(), cx)
                             }))
                             .child(icons::icon(icons::g::TAG, 13.0, theme.text_3))
                             .child(div().flex_1().child(label))
@@ -7452,7 +7855,227 @@ impl RootView {
                             ),
                     );
                 }
-                panel = panel.child(list);
+                if total > shown {
+                    panel = panel.child(
+                        div()
+                            .text_size(font::tsize(font::CAPTION))
+                            .text_color(theme.text_4)
+                            .child(format!("还有 {} 个分类未列出", total - shown)),
+                    );
+                }
+            }
+            Dialog::RemoveFromCategory { id, name, owned } => {
+                let owned_list = owned.clone();
+                let file_id = *id;
+                let file_name = name.clone();
+                panel = panel.child(
+                    div()
+                        .text_size(font::tsize(font::SMALL))
+                        .text_color(theme.text_3)
+                        .child(format!(
+                            "「{name}」当前在 {} 个分类里，点哪一行就从哪个分类移出。只解除归属，文件本身不动。",
+                            owned_list.len()
+                        )),
+                );
+                // 只列"这个文件真正在的分类"，与分类总数无关：一万个分类也只列它自己那几条。
+                // 每行都作为面板的直接子元素（不套中间容器）：遮罩层下只有面板直属的
+                // 可交互元素能稳定拿到命中框，套一层 flex 容器后点击会落到遮罩上。
+                let shown = owned_list.len().min(10);
+                for (category_id, category_name) in owned_list.iter().take(shown) {
+                    let cid = category_id.clone();
+                    let cname = category_name.clone();
+                    let fname = file_name.clone();
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .h(px(font::s(32.0)))
+                            .px(px(10.0))
+                            .rounded(px(radius::SM))
+                            .bg(theme.surface_3)
+                            .text_size(font::tsize(font::BODY))
+                            .text_color(theme.text_1)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_in_category_dialog(
+                                    file_id,
+                                    cid.clone(),
+                                    cname.clone(),
+                                    fname.clone(),
+                                    cx,
+                                )
+                            }))
+                            .child(icons::icon(icons::g::TAG, 13.0, theme.text_3))
+                            .child(div().flex_1().child(category_name.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(font::tsize(font::CAPTION))
+                                    .text_color(theme.text_4)
+                                    .child(icons::icon(icons::g::REMOVE, 12.0, theme.text_4))
+                                    .child("移出"),
+                            ),
+                    );
+                }
+                if owned_list.len() > shown {
+                    panel = panel.child(
+                        div()
+                            .text_size(font::tsize(font::CAPTION))
+                            .text_color(theme.text_4)
+                            .child(format!(
+                                "还有 {} 个分类没列出，可到下方面板或用「移出全部」处理",
+                                owned_list.len() - shown
+                            )),
+                    );
+                }
+                if owned_list.len() > 1 {
+                    let total = owned_list.len();
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(font::s(28.0)))
+                                    .px(px(16.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(theme.surface_4)
+                                    .text_size(font::tsize(font::SMALL))
+                                    .text_color(theme.text_2)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.clear_categories_of_file(file_id, file_name.clone(), cx)
+                                    }))
+                                    .child(format!("移出全部 {total} 个分类")),
+                            ),
+                    );
+                }
+            }
+            Dialog::AddSoftware {
+                name_input,
+                path_input,
+                error,
+            } => {
+                // 只问两件事：软件叫什么、文件存在哪个目录。安装位置不问（设计文档 9.6）
+                panel = panel.child(
+                    div()
+                        .text_size(font::tsize(font::SMALL))
+                        .text_color(theme.text_3)
+                        .child("填软件名称和它存放文件的目录。保存后这个目录会加入扫描范围并立即建索引；磁盘上的文件不会被改动，也不会被移动或改名。"),
+                );
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(theme.text_4)
+                                .child("软件名称"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(px(font::s(32.0)))
+                                .px(px(10.0))
+                                .rounded(px(radius::SM))
+                                .bg(theme.surface_4)
+                                .border_1()
+                                .border_color(theme.line)
+                                .child(div().flex_1().child(name_input.clone())),
+                        ),
+                );
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(theme.text_4)
+                                .child("文件存储目录"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(px(font::s(32.0)))
+                                .px(px(10.0))
+                                .rounded(px(radius::SM))
+                                .bg(theme.surface_4)
+                                .border_1()
+                                .border_color(theme.line)
+                                .child(div().flex_1().child(path_input.clone())),
+                        ),
+                );
+                // 「选择文件夹…」：调系统原生目录选择框，选完回填上面的路径框
+                panel = panel.child(
+                    div().flex().items_center().justify_end().child(widgets::tool_button(
+                        "选择文件夹…",
+                        theme,
+                        false,
+                        cx.listener(|this, _, window, cx| this.pick_software_dir(window, cx)),
+                    )),
+                );
+                if let Some(error) = error {
+                    panel = panel.child(
+                        div()
+                            .text_size(font::tsize(font::CAPTION))
+                            .text_color(theme.danger)
+                            .child(error.clone()),
+                    );
+                }
+                // 底部两个按钮直接挂面板、自身撑满整行：套容器或只占文字宽时，
+                // 鼠标点到按钮旁的容器空白就落不到监听上，整行更稳、也符合 Win11 对话框
+                panel = panel.child(
+                    div()
+                        .id("software-add-ok")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .h(px(font::s(34.0)))
+                        .rounded(px(radius::SM))
+                        .bg(theme.brand)
+                        .text_color(theme.on_brand)
+                        .text_size(font::tsize(font::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm_dialog(window, cx)))
+                        .child("添加并加入扫描范围"),
+                );
+                panel = panel.child(
+                    div()
+                        .id("software-add-cancel")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .h(px(font::s(32.0)))
+                        .rounded(px(radius::SM))
+                        .bg(theme.surface_4)
+                        .border_1()
+                        .border_color(theme.line)
+                        .text_color(theme.text_2)
+                        .text_size(font::tsize(font::SMALL))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))
+                        .child("取消"),
+                );
             }
             _ => {}
         }
@@ -7487,8 +8110,20 @@ impl RootView {
             }
         }
 
-        // 按钮区
-        if !matches!(dialog, Dialog::AddToCategory { .. }) {
+        // 按钮区（添加软件对话框自带两个直挂按钮，不在这里再画一遍）
+        if !matches!(
+            dialog,
+            Dialog::AddToCategory { .. }
+                | Dialog::RemoveFromCategory { .. }
+                | Dialog::AddSoftware { .. }
+        ) {
+            let confirm_label = if danger {
+                "删除"
+            } else if matches!(dialog, Dialog::AddSoftware { .. }) {
+                "添加"
+            } else {
+                "确定"
+            };
             panel = panel.child(
                 div()
                     .flex()
@@ -7515,7 +8150,7 @@ impl RootView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_dialog(window, cx)
                             }))
-                            .child(if danger { "删除" } else { "确定" }),
+                            .child(confirm_label),
                     ),
             );
         }
@@ -7534,31 +8169,13 @@ impl RootView {
                 // 同上：遮罩要 occlude，否则滚轮会同时带滚后面的列表
                 .occlude()
                 .on_mouse_down(MouseButton::Left, {
-                    let slot = self.dialog_bounds.clone();
                     let hit = cx.entity().downgrade();
-                    move |ev: &gpui::MouseDownEvent, _, cx: &mut gpui::App| {
-                        // 点面板内交给面板自己的按钮处理，点面板外才关闭对话框
-                        let inside = slot
-                            .take()
-                            .map(|b| {
-                                slot.set(Some(b));
-                                b.contains(&ev.position)
-                            })
-                            .unwrap_or(false);
-                        if inside {
-                            return;
-                        }
+                    // 面板里的按下已被面板 stop_propagation 拦下，能走到这里的都是点在外面的
+                    move |_ev: &gpui::MouseDownEvent, _, cx: &mut gpui::App| {
                         let _ = hit.update(cx, |this, cx| this.close_dialog(cx));
                     }
                 })
                 .child(panel)
-                // 遮罩的子元素就是面板：每帧把面板矩形记下来，遮罩靠它判定内外
-                .on_children_prepainted({
-                    let slot = self.dialog_bounds.clone();
-                    move |bounds, _, _| {
-                        slot.set(bounds.first().copied());
-                    }
-                })
                 .into_any_element(),
         )
     }

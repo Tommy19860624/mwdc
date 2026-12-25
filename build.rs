@@ -12,6 +12,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=assets/app.ico");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -30,13 +31,25 @@ fn main() {
         return;
     };
 
+    // app.rc 是模板：里面的版本号占位值在编译期按 Cargo.toml 的 version 改写，
+    // 这样升版本只改 Cargo.toml 一处，exe 属性的文件/产品版本不会再漏。
+    let template = std::fs::read_to_string(manifest.join("app.rc")).unwrap_or_default();
+    let gen_path = out_dir.join("mwdc_gen.rc");
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let generated = patch_version(&template, &pkg_version);
+    if std::fs::write(&gen_path, generated).is_err() {
+        println!("cargo:warning=写入生成版 app.rc 失败，退回原始 app.rc");
+    }
+    let rc_file = if gen_path.is_file() { gen_path } else { manifest.join("app.rc") };
+
     let status = Command::new(&rc)
         .current_dir(&manifest)
         .arg("/nologo")
         .arg("/fo")
         .arg(&res_path)
-        .arg("app.rc")
+        .arg(&rc_file)
         .status();
+
 
     match status {
         Ok(s) if s.success() => {
@@ -45,6 +58,38 @@ fn main() {
         Ok(s) => println!("cargo:warning=rc.exe 退出码 {s}，跳过图标资源"),
         Err(e) => println!("cargo:warning=rc.exe 执行失败：{e}"),
     }
+}
+
+/// 把 app.rc 模板里的版本号改成当前包版本。
+///
+/// 模板里写的是 `FILEVERSION 4,0,0,0` / `"4.0.0.0"` 这类占位值，这里统一替换成
+/// `a,b,c,0` 与 `"a.b.c.0"`（第四段固定 0，Windows 只用到前三段）。
+fn patch_version(template: &str, version: &str) -> String {
+    let mut nums: Vec<u32> = version
+        .split('.')
+        .map(|s| s.trim().parse::<u32>().unwrap_or(0))
+        .collect();
+    nums.resize(4, 0);
+    let quad = format!("{},{},{},{}", nums[0], nums[1], nums[2], nums[3]);
+    let dotted = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
+
+    let mut out = String::with_capacity(template.len() + 32);
+    for line in template.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("FILEVERSION") {
+            out.push_str(&format!("FILEVERSION {quad}\n"));
+        } else if trimmed.starts_with("PRODUCTVERSION") {
+            out.push_str(&format!("PRODUCTVERSION {quad}\n"));
+        } else if trimmed.starts_with("VALUE \"FileVersion\"") {
+            out.push_str(&format!("            VALUE \"FileVersion\", \"{dotted}\"\n"));
+        } else if trimmed.starts_with("VALUE \"ProductVersion\"") {
+            out.push_str(&format!("            VALUE \"ProductVersion\", \"{dotted}\"\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// 找 rc.exe：先 PATH，再 Windows Kits 各版本（取版本号最大的 x64）

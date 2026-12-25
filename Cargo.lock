@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "mwdc"
-version = "4.0.0"
+version = "4.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
