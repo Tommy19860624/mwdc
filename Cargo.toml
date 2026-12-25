@@ -1,6 +1,6 @@
 [package]
 name = "mwdc"
-version = "4.0.2"
+version = "4.0.3"
 edition = "2021"
 description = "MWDC Windows local file index manager (GPUI)"
 authors = ["Yangming <ym_aspnet@outlook.com>"]

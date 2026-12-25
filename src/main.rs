@@ -87,6 +87,8 @@ fn main() {
     scanner::set_hidden_options(config::include_hidden(&paths), config::skip_system_dirs(&paths));
     let _ = scanner::purge_hidden(&paths.db);
     let _ = software::retire_defaults(&paths.db);
+    // 软件来源页不预置任何默认软件：启动时不再跑自动探测写库（设计文档 9.5）。
+    // 需要某个软件的文件目录，用「添加软件」自己登记；detect_and_sync 只刷新库里已有的行。
     let _ = software::detect_and_sync(&paths.db);
     let _ = software::ensure_roots(&paths.db);
 

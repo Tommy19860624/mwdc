@@ -252,25 +252,44 @@ fn detect_one(rule: &Rule) -> Detected {
     }
 }
 
-/// 清掉已经不再预置的旧来源（飞秋这类历史探测行）：手动配置过的保留，
-/// 因为那已经是用户自己的决定（设计文档 9.6）。
+/// 退役历史遗留的"自动探测来源"：凡是没有手动标记（Manual=0）的行，一律标成已移除。
+///
+/// 4.0.3 起软件来源页不预置任何默认软件——微信、QQ 这类内置探测项不再自动挂在列表里，
+/// 需要就去「添加软件」自己登记。这里保留的是用户自己配过（Manual=1）的来源。
 pub fn retire_defaults(db_path: &str) -> Result<usize, String> {
     let rows = db::get_software_sources(db_path)?;
     let mut removed = 0usize;
     for row in rows {
-        let builtin = RULES.iter().any(|r| r.code == row.code);
-        if !builtin && !row.manual {
-            if db::delete_software_source(db_path, &row.code).is_ok() {
-                removed += 1;
+        if row.manual {
+            continue;
+        }
+        let path = row.data_path.trim().to_string();
+        if db::delete_software_source(db_path, &row.code).is_ok() {
+            removed += 1;
+            // 退役的同时把它带来的扫描范围一起摘掉，否则目录还在后台被扫
+            if !path.is_empty() {
+                let still_used = db::get_software_sources(db_path)
+                    .map(|list| list.iter().any(|x| x.data_path == path))
+                    .unwrap_or(false);
+                if !still_used {
+                    let _ = db::remove_root(db_path, &path);
+                }
             }
         }
     }
     Ok(removed)
 }
 
-/// 跑一遍探测并写入数据库，返回最新的软件来源列表。
+/// 跑一遍探测，返回最新的软件来源列表。
+///
+/// **不新增任何来源。** 只对库里已经存在的行刷新探测状态（说明、是否装得上），
+/// 这样"软件来源"永远是用户自己登记的那几条，不会凭空冒出微信、QQ 这种默认项。
 pub fn detect_and_sync(db_path: &str) -> Result<Vec<SoftwareSourceRow>, String> {
+    let existing = db::get_software_sources(db_path)?;
     for rule in RULES {
+        if !existing.iter().any(|x| x.code == rule.code) {
+            continue;
+        }
         let found = detect_one(rule);
         let row = SoftwareSourceRow {
             code: rule.code.to_string(),
@@ -279,7 +298,7 @@ pub fn detect_and_sync(db_path: &str) -> Result<Vec<SoftwareSourceRow>, String> 
             installed: found.installed,
             // 安装路径不再入库：装在哪不影响能不能看到文件（设计文档 9.6）
             install_path: String::new(),
-            data_path: found.data_path,
+            data_path: found.data_path.trim().to_string(),
             manual: false,
             detected: found.installed,
             note: found.note,
@@ -311,27 +330,11 @@ pub fn ensure_roots(db_path: &str) -> Result<usize, String> {
     Ok(added)
 }
 
-/// 给设置页用的软件清单：即使没探测到，也把内置软件列出来，方便用户手动填；
-/// 用户手动添加的来源已经在库里，一起返回。
+/// 软件来源清单：库里有什么就返回什么。
+///
+/// 早先这里会在末尾补上内置规则里"没探测到"的微信、QQ 占位行，结果这两条永远挂在列表里、
+/// 移除后还会被补回来。现在不补任何默认项——没探测到的软件不出现在列表里，
+/// 用户需要的其它软件用「添加软件」自己登记。
 pub fn list_with_defaults(db_path: &str) -> Result<Vec<SoftwareSourceRow>, String> {
-    let existing = db::get_software_sources(db_path)?;
-    let mut out = existing;
-    for rule in RULES {
-        if !out.iter().any(|x| x.code == rule.code) {
-            out.push(SoftwareSourceRow {
-                code: rule.code.to_string(),
-                name: rule.name.to_string(),
-                icon: rule.icon.to_string(),
-                installed: false,
-                install_path: String::new(),
-                data_path: String::new(),
-                manual: false,
-                detected: false,
-                note: "尚未探测".into(),
-                file_count: 0,
-                has_password: false,
-            });
-        }
-    }
-    Ok(out)
+    db::get_software_sources(db_path)
 }

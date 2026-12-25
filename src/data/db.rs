@@ -272,8 +272,9 @@ pub fn initialize(path: &str) -> Result<(), String> {
     // 「指定目录」页只展示 manual 的那些
     add_column(&conn, "Scan_Root", "Origin", "TEXT NOT NULL DEFAULT 'manual'");
     // 老库里没有 Origin，凡是与软件来源 DataPath 重合的范围都补成 auto
+    // （已被用户移除的来源不算：Dismissed=1 的行不再占用扫描范围）
     let _ = conn.execute(
-        "UPDATE Scan_Root SET Origin='auto' WHERE Path IN (SELECT DataPath FROM Software_Source WHERE TRIM(DataPath)<>'')",
+        "UPDATE Scan_Root SET Origin='auto' WHERE Path IN (SELECT DataPath FROM Software_Source WHERE TRIM(DataPath)<>'' AND COALESCE(Dismissed,0)=0)",
         [],
     );
     add_column(&conn, "Scan_Task", "Folders", "INTEGER NOT NULL DEFAULT 0");
@@ -294,6 +295,8 @@ pub fn initialize(path: &str) -> Result<(), String> {
     add_column(&conn, "Software_Source", "Detected", "INTEGER NOT NULL DEFAULT 0");
     add_column(&conn, "Software_Source", "Note", "TEXT NOT NULL DEFAULT ''");
     add_column(&conn, "Software_Source", "UpdatedAt", "TEXT NOT NULL DEFAULT ''");
+    // 设计文档 9.6：用户移除过的来源留一条 Dismissed=1 的记录，自动探测不再把它写回来
+    add_column(&conn, "Software_Source", "Dismissed", "INTEGER NOT NULL DEFAULT 0");
 
     conn.execute_batch(
         r#"
@@ -840,7 +843,8 @@ pub fn get_software_sources(path: &str) -> Result<Vec<SoftwareSourceRow>, String
             "SELECT Code, Name, COALESCE(Icon,''), COALESCE(Installed,0), COALESCE(InstallPath,''),
                     COALESCE(DataPath,''), COALESCE(Manual,0), COALESCE(Detected,0), COALESCE(Note,''),
                     CASE WHEN COALESCE(PasswordHash,'') = '' THEN 0 ELSE 1 END
-             FROM Software_Source ORDER BY COALESCE(Installed,0) DESC, Name",
+             FROM Software_Source WHERE COALESCE(Dismissed,0) = 0
+             ORDER BY COALESCE(Installed,0) DESC, Name",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -903,24 +907,45 @@ pub fn save_software_source(path: &str, row: &SoftwareSourceRow, manual: bool) -
 }
 
 /// 移除一条软件来源：只删这条配置，索引记录与磁盘文件都不动（设计文档 9.6）。
+/// 实现上是把行标成 Dismissed=1 而不是物理删除——否则下一次自动探测会把它原样写回来，
+/// 表现就是"微信、QQ 怎么都移除不掉"。
 pub fn delete_software_source(path: &str, code: &str) -> Result<(), String> {
     let conn = connect(path)?;
-    conn.execute("DELETE FROM Software_Source WHERE Code = ?1", params![code])
-        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE Software_Source SET Dismissed = 1, UpdatedAt = ?2 WHERE Code = ?1",
+        params![code, now_string()],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// 自动探测只覆盖手动标记为 0 的字段，避免把用户设置冲掉。
+/// 把被移除过的来源重新放出来（用户在设置里重新登记同一个内置软件时用）。
+pub fn restore_software_source(path: &str, code: &str) -> Result<(), String> {
+    let conn = connect(path)?;
+    conn.execute(
+        "UPDATE Software_Source SET Dismissed = 0, UpdatedAt = ?2 WHERE Code = ?1",
+        params![code, now_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 自动探测只覆盖手动标记为 0 的字段，避免把用户设置冲掉；
+/// 用户移除过（Dismissed=1）的来源直接跳过，不再复活。
 pub fn apply_detection(path: &str, row: &SoftwareSourceRow) -> Result<(), String> {
     let conn = connect(path)?;
-    let existing: Option<(i64, i64)> = conn
+    let existing: Option<(i64, i64, i64)> = conn
         .query_row(
-            "SELECT COALESCE(Manual,0), COALESCE(Installed,0) FROM Software_Source WHERE Code = ?1",
+            "SELECT COALESCE(Manual,0), COALESCE(Installed,0), COALESCE(Dismissed,0) FROM Software_Source WHERE Code = ?1",
             params![row.code],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
-    if let Some((manual, _)) = existing {
+    if let Some((manual, _, dismissed)) = existing {
+        if dismissed != 0 {
+            // 用户已经明确移除过这份来源：探测结果不入库、不复活
+            return Ok(());
+        }
         if manual != 0 {
             // 手动配置优先：只更新探测标记与说明，不动状态和路径
             conn.execute(
