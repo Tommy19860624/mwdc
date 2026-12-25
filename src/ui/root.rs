@@ -5715,7 +5715,7 @@ impl RootView {
                     div()
                         .text_size(font::tsize(font::BODY))
                         .text_color(theme.text_1)
-                        .child("正文：安大生产管控系统 · MES 实施计划"),
+                        .child("正文：年度经营分析报告 · 2026 上半年"),
                 )
                 .child(
                     div()
