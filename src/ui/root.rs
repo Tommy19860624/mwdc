@@ -1965,10 +1965,34 @@ impl RootView {
         let (name_input, path_input) = (name_input.clone(), path_input.clone());
         match services::add_software_source(name.clone(), path, &self.state) {
             Ok(list) => {
-                self.sources = list;
+                self.sources = list.clone();
                 self.dialog = None;
+                // 加进去了但条数是 0 的时候，用户会以为"添加失败"，这里直接把原因说出来
+                let mut note = String::new();
+                if let Some(row) = list.iter().find(|r| r.name == name) {
+                    match services::get_source_files(
+                        row.code.clone(),
+                        Some(1),
+                        Some(1),
+                        None,
+                        None,
+                        None,
+                        None,
+                        String::new(),
+                        &self.state,
+                    ) {
+                        Ok(page) if page.total > 0 => {
+                            note = format!("，已索引 {} 个文件", page.total)
+                        }
+                        Ok(_) => {
+                            note = "，但这个目录下暂时没有受管类型的文件（可到「设置 → 文件类型」放宽勾选）"
+                                .to_string()
+                        }
+                        Err(_) => {}
+                    }
+                }
                 self.toast = Some((
-                    format!("已添加软件来源「{name}」，目录已加入扫描范围"),
+                    format!("已添加软件来源「{name}」{note}"),
                     Instant::now(),
                 ));
                 self.refresh_meta(cx);
@@ -2008,6 +2032,12 @@ impl RootView {
     }
 
     fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 「添加软件来源」必须先于 take 处理：submit_add_software 要从 self.dialog 读两个输入框，
+        // 一旦先 take 掉，它拿不到输入框就直接 return——表现就是点按钮后框关了、什么也没加。
+        if matches!(self.dialog, Some(Dialog::AddSoftware { .. })) {
+            self.submit_add_software(cx);
+            return;
+        }
         let Some(dialog) = self.dialog.take() else { return };
         match dialog {
             Dialog::Rename { id, input, .. } => {
@@ -2175,8 +2205,7 @@ impl RootView {
                 // 同上：实际动作发生在点某一行（或"全部移出"）时
             }
             Dialog::AddSoftware { .. } => {
-                // 实际动作在 submit_add_software 里：按钮点和输入框回车共用同一段
-                self.submit_add_software(cx);
+                // 不会走到这里：函数开头已经对 AddSoftware 提前处理（见上方注释）
             }
         }
         let _ = window;
@@ -6305,12 +6334,10 @@ impl RootView {
                                 ),
                         )
                         .child(status)
-                        .child(widgets::icon_button(
-                            icons::g::FOLDER_OPEN,
-                            26.0,
+                        .child(widgets::primary_button(
+                            "更改目录",
                             theme,
                             true,
-                            "手动选择目录",
                             cx.listener(move |this, _, _, cx| {
                                 this.pick_known_dir(key_pick.clone(), cx)
                             }),
@@ -6320,7 +6347,7 @@ impl RootView {
                             26.0,
                             theme,
                             true,
-                            "重新挂载",
+                            "重新挂载（按系统注册表再解析一次）",
                             cx.listener(move |this, _, _, cx| {
                                 this.remount_known(key_remount.clone(), cx)
                             }),
@@ -6337,7 +6364,7 @@ impl RootView {
                     div()
                         .text_size(font::tsize(font::CAPTION))
                         .text_color(theme.text_4)
-                        .child("启动时会自动挂载这六个目录；某一项没挂上（路径为空或目录已被删除）就在这里点文件夹图标手动选一个，选中立即生效。"),
+                        .child("启动时会自动挂载这六个目录，并把它们加入扫描范围。自动解析出来的不对（比如桌面被 OneDrive 挪走、下载目录指向了别的盘、或者压根没解析到），点行尾「更改目录」自己选一个，选中立即生效、立即建索引，下次启动也不会被自动值覆盖。"),
                 )
                 .child(widgets::setting_card("常用目录", theme, vec![rows.into_any_element()]))
                 .child(
@@ -8168,13 +8195,10 @@ impl RootView {
                 .bg(theme.mask)
                 // 同上：遮罩要 occlude，否则滚轮会同时带滚后面的列表
                 .occlude()
-                .on_mouse_down(MouseButton::Left, {
-                    let hit = cx.entity().downgrade();
-                    // 面板里的按下已被面板 stop_propagation 拦下，能走到这里的都是点在外面的
-                    move |_ev: &gpui::MouseDownEvent, _, cx: &mut gpui::App| {
-                        let _ = hit.update(cx, |this, cx| this.close_dialog(cx));
-                    }
-                })
+                // 故意不在遮罩上挂"点一下关掉对话框"：
+                // gpui 0.3 里遮罩的 on_mouse_down 会先于面板内容拿到事件，
+                // 结果就是点「添加并加入扫描范围」这类按钮时框先被关掉、提交根本没发生。
+                // 关闭一律走：取消按钮 / 标题右侧 × / Esc。
                 .child(panel)
                 .into_any_element(),
         )
@@ -8659,7 +8683,12 @@ impl RootView {
             Ok(Some(path)) => match services::known::set_path(&self.state, &key, &path, false) {
                 Ok(_) => {
                     self.known = services::known::current(&self.state);
-                    self.toast = Some((format!("{label}已指向该目录"), Instant::now()));
+                    self.toast = Some((
+                        format!("{label}已指向该目录，并加入扫描范围（已按当前文件类型建索引）"),
+                        Instant::now(),
+                    ));
+                    // 指定完就是用户想看这个目录里的文件：刷一次列表，别让他手动刷新
+                    self.reload(cx);
                 }
                 Err(e) => self.toast = Some((format!("{label}挂载失败：{e}"), Instant::now())),
             },
