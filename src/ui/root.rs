@@ -2777,12 +2777,15 @@ impl RootView {
         );
         let maximized = window.is_maximized();
 
+        // 注意：gap / margin / 父容器 padding 都会变成"没有归属元素"的空白，
+        // 系统 NCHITTEST 只认 window_control_area 覆盖到的区域，那些空白就拖不动窗体。
+        // 所以这条标题栏一律 gap 0，间距改由「拖动区自己的 padding」或 6px 拖动占位块提供，
+        // 让整条顶栏除了输入框和按钮，其余像素都落在某个 Drag 区里。
         div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(0.0))
             .h(px(font::s(38.0)))
-            .pl(px(10.0))
             .flex_shrink(0.0)
             .bg(theme.surface)
             .border_b_1()
@@ -2793,6 +2796,9 @@ impl RootView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
+                    .h_full()
+                    .pl(px(10.0))
+                    .pr(px(6.0))
                     .flex_shrink_0()
                     .id("titlebar-brand")
                     .window_control_area(WindowControlArea::Drag)
@@ -2849,8 +2855,10 @@ impl RootView {
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
-                    // 左侧多让出余白，使搜索组落在内容区中线（而非窗口中线）
-                    .mr(px(238.0))
+                    // 左侧 6px 与导航按钮组的间距；右侧 238px 是让搜索组落在内容区中线的余白
+                    // —— 两者都做成 padding（区域归本元素），这样 244px 空白也能拖窗
+                    .pl(px(6.0))
+                    .pr(px(244.0))
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
@@ -2896,6 +2904,14 @@ impl RootView {
                         .into_any_element()
                     }),
             )
+            // 搜索框与 Ctrl+F1 之间 6px：本身是空白，交给一个透明拖动块，别留成拖不动的缝
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(6.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 div()
                     .id("titlebar-quick-btn")
@@ -2933,6 +2949,9 @@ impl RootView {
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
+                    // 两侧各 6px 间距，用 padding 顶替 gap，空白也能拖窗
+                    .pl(px(6.0))
+                    .pr(px(6.0))
                     .window_control_area(WindowControlArea::Drag),
             )
             // 中：空白拖动区 + 双击最大化
@@ -7800,217 +7819,375 @@ impl RootView {
         self.settings_shell("hotkeys", body, cx)
     }
 
-    /// 使用说明：一页读完全部用法。分章节排版（上手 → 界面 → 找文件 → 处理 → 整理 → 设置 → 排查），
-    /// 每章一张卡，每条一句标题加一句说明，读起来像手册而不是设置项。
+    /// 图文使用说明：每一步都配一张软件里的真实截图，文字尽量短、用日常说法，
+    /// 不熟悉电脑的人也能照着点。截图在编译期打进 exe，不依赖外部资源文件。
     fn render_guide_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let chapters: Vec<(&str, Vec<(&str, &str)>)> = vec![
-            (
-                "上手三步",
-                vec![
+
+        // 每条：编号（None 表示没有编号的正文）+ 短标题 + 一句人话
+        type Row = (Option<&'static str>, &'static str, &'static str);
+        // 配图：图名（对应 help_image）、显示宽、显示高、图注
+        type Shot = (&'static str, f32, f32, &'static str);
+        struct Chapter {
+            no: &'static str,
+            title: &'static str,
+            lead: &'static str,
+            rows: Vec<Row>,
+            shots: Vec<Shot>,
+        }
+
+        let chapters: Vec<Chapter> = vec![
+            Chapter {
+                no: "一",
+                title: "三分钟上手",
+                lead: "第一次用只做这三件事，做完就能找文件了。",
+                rows: vec![
                     (
-                        "一、加扫描范围",
-                        "点左侧「指定目录」，在标题后面的 + 里选一个文件夹。索引只在这几个目录里找文件，不会改动磁盘上的任何东西。",
+                        Some("1"),
+                        "先加一个要管的文件夹",
+                        "点最左边竖排图标里的「指定目录」，再点标题右边的 + ，选一个文件夹（比如 D 盘的资料盘）。MWDC 只在这个文件夹里建目录，不会改动里面的任何东西。",
                     ),
                     (
-                        "二、扫描建索引",
-                        "加完后点内容区右上角的「扫描」。进度显示在左下角那个环里，进行中是红的、完成后变绿。之后每次启动只补新增和改动的文件。",
+                        Some("2"),
+                        "让它扫一遍",
+                        "点内容区右上角的「扫描」。左下角那个圆圈就是进度：红色表示还在跑，绿色表示跑完了。第一次文件多，要等几分钟。",
                     ),
                     (
-                        "三、开始用",
-                        "「最近访问」按日期列出所有文件；桌面、文档、下载、图片、视频、音频这六个常用目录已自动挂好，点一下就到。",
+                        Some("3"),
+                        "开始找",
+                        "点最上面的「最近访问」看全部文件。桌面、文档、下载、图片、视频、音频这六个地方已经自动挂好了，点一下就进去。",
                     ),
                 ],
-            ),
-            (
-                "界面在哪",
-                vec![
+                shots: vec![(
+                    "overview",
+                    820.0,
+                    413.0,
+                    "装好之后大概就是这个样子：文件按日期分组，卡片上是图标、名字、大小和日期（图里是演示用的示例文件）。",
+                )],
+            },
+            Chapter {
+                no: "二",
+                title: "界面上每一块是什么",
+                lead: "从左到右、从上到下认一遍，以后就不会迷路。",
+                rows: vec![
                     (
-                        "左侧活动栏",
-                        "自上而下六个分区：最近访问、指定目录、软件、自定义分类、整理、设置。最下面三道横线可以把侧栏折叠起来，只留图标。",
+                        None,
+                        "最左边一竖排图标",
+                        "最近访问、指定目录、软件、自定义分类、整理、设置。点哪个，右边就换成哪个；最下面三道横线可以把侧栏收起来，只留图标。",
                     ),
                     (
+                        None,
                         "侧栏",
-                        "当前分区里的目录、软件、分类或重复组清单；大标题后面的 + 就是就地新增，不用去别处找入口。",
+                        "这里放的是当前这一块里有什么。大标题后面的 + 就是在原地新增，不用去别的地方找入口。",
                     ),
                     (
-                        "页头",
-                        "第一行是标题与条目数，右边是时间分段、视图切换、刷新、扫描；第二行是按这一页实际出现的文件类型生成的胶囊。",
+                        None,
+                        "页头第一行",
+                        "左边是标题和「共多少项」，右边是时间分段、视图切换、刷新、扫描。",
                     ),
                     (
+                        None,
+                        "页头第二行",
+                        "按这一页实际出现的类型列出小胶囊，点一颗就只看这一类，再点「全部」恢复。",
+                    ),
+                    (
+                        None,
                         "内容区",
-                        "文件按「今天 / 昨天 / 本周内 / 本月内 / 更早」分组，卡片上是图标、文件名、大小和日期。",
+                        "文件按今天、昨天、本周内、本月内、更早分组；卡片上是图标、文件名、大小和日期。",
                     ),
                     (
-                        "底部与左下角",
-                        "底边是当前路径的面包屑（每一段都能点回上一级）和「已显示 X / 总数」；左下角两个环分别是扫描与预热的进度。",
-                    ),
-                    (
-                        "标题栏",
-                        "最左边是软件名，接着是后退、前进、上一级，中间是搜索框，右边是最小化、最大化、关闭。",
+                        None,
+                        "最底下一行",
+                        "左边是当前在哪一层（每一段都能点回上一级），右边是「已显示多少 / 一共多少」。",
                     ),
                 ],
-            ),
-            (
-                "找文件",
-                vec![
+                shots: vec![(
+                    "paths",
+                    880.0,
+                    252.0,
+                    "左边是「指定目录」，中间是文件夹树，右边是内容区；最底下一行会告诉你现在在哪一层。",
+                )],
+            },
+            Chapter {
+                no: "三",
+                title: "想找某个文件",
+                lead: "先缩小范围，再打几个字，比一层层翻文件夹快得多。",
+                rows: vec![
                     (
-                        "时间分段",
-                        "全部时间 / 今天 / 近 7 天 / 近 30 天，按修改时间筛，选完立刻生效。",
+                        None,
+                        "按时间缩小",
+                        "页头右边的全部时间 / 今天 / 近 7 天 / 近 30 天，点一下就立刻生效。",
                     ),
                     (
-                        "类型胶囊",
-                        "页头第二行按这一页实际出现的类型列出数量，点一颗只留这一类，再点「全部」恢复。它只筛已经加载的这一页，不重新查库；换目录或换时间会自动回到「全部」。",
+                        None,
+                        "只看某一类",
+                        "页头第二行的小胶囊，比如「文档」「图片」，点一下只剩这一类。",
                     ),
                     (
-                        "视图切换",
-                        "瀑布流、网格、列表三种，选哪个下次打开还是哪个，也可以在设置里定默认视图。",
+                        None,
+                        "按名字搜",
+                        "顶部中间的搜索框打几个字回车就行；按 Ctrl+F 可以直接跳进搜索框。",
                     ),
                     (
-                        "搜索框",
-                        "打文件名回车就是搜文件名；Ctrl+F 直接跳到搜索框；历史关键词留在左侧一栏，点一条重搜，点 × 单条删掉。",
+                        None,
+                        "在别的软件里也能搜",
+                        "任何地方按 Ctrl+F1 都会弹出搜索框，不用先切回 MWDC。搜过的词会留在左边一栏，点一条就能重搜。",
                     ),
                     (
-                        "Ctrl+F1 快速搜索",
-                        "在任何程序里按都能唤出搜索浮层，不用先切回 MWDC。组合键可以在设置→快捷键里改。",
+                        None,
+                        "按内容搜",
+                        "设置 → 系统与性能里把「全文检索」「PDF 正文索引」「图片文字识别」打开，之后能按文件里写了什么来搜，不只是文件名。",
                     ),
                     (
-                        "全文检索",
-                        "设置→系统与性能里打开后，会给 txt、md、log、Word、Excel、PPT、PDF 建正文索引（就是左下角那个「预热」环），之后能按文件内容搜，而不只是文件名。",
+                        None,
+                        "换一种看法",
+                        "右上角三个小按钮切换瀑布流 / 网格 / 列表，选哪个下次打开还是哪个。",
                     ),
                 ],
-            ),
-            (
-                "处理文件",
-                vec![
+                shots: vec![(
+                    "quick",
+                    630.0,
+                    114.0,
+                    "Ctrl+F1 一按就弹出来，打完字回车直接跳到那个文件。下面的圆圈显示扫描和预热（建正文索引）的进度：红色是没跑完，绿色是跑完了。",
+                )],
+            },
+            Chapter {
+                no: "四",
+                title: "文件能做的操作",
+                lead: "选中一个文件，能做的事都在这里。",
+                rows: vec![
                     (
+                        None,
                         "打开",
-                        "双击或回车打开。单击是「选中」还是「打开 / 详情」，在设置→视图与交互里选，与双击互不冲突。",
+                        "双击卡片，或者选中后按回车。",
                     ),
                     (
+                        None,
+                        "单击做什么",
+                        "可以设成「只选中」，也可以设成「打开」或「看详情」，在设置 → 视图与交互里选。",
+                    ),
+                    (
+                        None,
                         "右键菜单",
-                        "打开、打开所在文件夹、查看详情、复制路径、复制到…、移动到…、加入分类、重命名、刷新、删除（进回收站）。",
+                        "打开、打开所在文件夹、查看详情、复制路径、复制到…、移动到…、加入分类、重命名、刷新、删除到回收站。",
                     ),
                     (
-                        "查看详情",
-                        "右侧抽屉里给出缩略图、完整路径、大小、创建与修改时间、来源与分类。取不到详情时不会拉一个空抽屉，只提示一句。",
+                        None,
+                        "看详情",
+                        "右侧抽屉里有缩略图、完整路径、大小、创建与修改时间。",
                     ),
                     (
+                        None,
                         "快捷键",
-                        "F2 重命名、Delete 删除、Enter 打开、F5 刷新、Ctrl+C 复制路径、Ctrl+F 聚焦搜索，完整清单在设置→快捷键。",
-                    ),
-                    (
-                        "竖直拖动分栏",
-                        "侧栏和目录树的右边缘可以拖动调宽，宽度会记住。",
+                        "F2 改名、Delete 删除、Enter 打开、F5 刷新、Ctrl+C 复制路径，完整一张表在设置 → 快捷键。",
                     ),
                 ],
-            ),
-            (
-                "整理重复与版本",
-                vec![
+                shots: vec![(
+                    "menu",
+                    356.0,
+                    556.0,
+                    "在文件上点右键，能做的事都在这儿（打开、打开所在位置、查看详情、复制路径、移动到、复制到、加入分类、重命名、刷新、删除到回收站）。",
+                )],
+            },
+            Chapter {
+                no: "五",
+                title: "重复文件和旧版本",
+                lead: "同一个文件存了好几份、或者改了好几版，这一页帮你找出来。",
+                rows: vec![
                     (
-                        "两个入口一份清单",
-                        "「重复文件」与「历史版本」按文件名归到同一份清单里，侧栏显示的是每一组的总份数。",
+                        None,
+                        "两个入口是一份清单",
+                        "「重复文件」和「历史版本」按文件名合成一份，侧栏写的是每一组有几份。",
                     ),
                     (
-                        "内容一致还是版本",
-                        "组内按内容哈希判断：完全一样的标「内容一致」，不同的标「版本」。哈希是扫描后另算的，还没算完时这里可能是空的。",
+                        None,
+                        "内容一样，还是版本不同",
+                        "完全一样的标「内容一致」，不一样的标「版本」。",
                     ),
                     (
-                        "位置清单",
-                        "点一组，右侧铺出这一组里每个文件的位置、大小与时间，看清哪个是要留的、哪个是散落出来的副本。",
+                        None,
+                        "点一组看位置",
+                        "右边列出这一组里每个文件在哪、多大、什么时候，看清楚哪个是要留的、哪个是散落出来的副本。",
                     ),
                     (
-                        "按类型收窄",
-                        "整理页顶部也有自己的类型胶囊，只算这一页出现过的类型。",
-                    ),
-                ],
-            ),
-            (
-                "设置与后台",
-                vec![
-                    (
-                        "七个设置页",
-                        "视图与交互（默认视图、单击行为）、界面字号（0.90～1.35 全局缩放）、文件类型（后缀过滤与分组）、常用目录、软件注册、扫描与索引、系统与性能，每项改完即时生效并自动保存。",
-                    ),
-                    (
-                        "软件注册",
-                        "微信、QQ、飞秋这类会把收到的文件存进各自目录的软件，注册后按软件单独看，不用再翻聊天记录找文件。",
-                    ),
-                    (
-                        "关闭到托盘",
-                        "默认点 × 只是隐藏窗口，后台继续扫描与索引；要真正退出用托盘图标上的菜单。",
-                    ),
-                    (
-                        "数据目录",
-                        "索引库、配置和日志都放在一个目录里，设置→系统与性能里可以直接打开。",
+                        None,
+                        "这里是空的",
+                        "说明哈希还没算完，等扫描跑完再进来。",
                     ),
                 ],
-            ),
-            (
-                "遇到问题时",
-                vec![
+                shots: vec![],
+            },
+            Chapter {
+                no: "六",
+                title: "设置和后台",
+                lead: "所有开关都在设置里，改完就生效，没有「确定」按钮。",
+                rows: vec![
                     (
+                        None,
+                        "最常改的三项",
+                        "视图与交互（默认视图、单击做什么、全局搜索最多出几条）、界面字号（整个界面放大缩小）、文件类型（只看哪些后缀）。",
+                    ),
+                    (
+                        None,
+                        "点 × 不是退出",
+                        "只是收进托盘，后台继续扫描建索引。真要退出，右键任务栏右下角的 MWDC 图标，选退出。",
+                    ),
+                    (
+                        None,
+                        "数据放在哪",
+                        "设置 → 系统与性能 最下面的「数据目录」，点「打开」就能看到索引库、配置和日志。",
+                    ),
+                    (
+                        None,
+                        "全程不联网",
+                        "PDF 正文索引和图片文字识别都用 Windows 自带的能力在本机算，不联网、不上传。",
+                    ),
+                ],
+                shots: vec![
+                    (
+                        "settings",
+                        890.0,
+                        444.0,
+                        "视图与交互这一页：多数人只需要在这里改默认视图和单击动作，右边还能调全局搜索最多出几条。",
+                    ),
+                    (
+                        "perf",
+                        890.0,
+                        340.0,
+                        "系统与性能：全文检索、PDF 正文、图片文字识别三个开关，开着能搜到文件里的字，但会吃 CPU 和内存；用不到就关掉。PDF 和 OCR 都在本机跑，不联网。",
+                    ),
+                ],
+            },
+            Chapter {
+                no: "七",
+                title: "碰到问题时",
+                lead: "先看这几条，八成的疑问都在这里。",
+                rows: vec![
+                    (
+                        None,
                         "列表是空的",
-                        "多半还没加扫描范围，或者扫描没跑完——看左下角扫描环是不是红色。",
+                        "先看左下角扫描圈是不是红的（还没跑完）；也可能还没加成文件夹。",
                     ),
                     (
+                        None,
                         "扫描很慢",
-                        "第一次是全量读目录，文件多就要几分钟；之后启动只补差异，很快。",
+                        "第一次要把每个目录都读一遍，文件多就要几分钟；以后开机只补新增和改过的，很快。",
                     ),
                     (
+                        None,
                         "重复文件是空的",
-                        "哈希还没算完。等扫描与哈希都结束后再进这一页。",
+                        "哈希还没算完，等一会儿再进这一页。",
                     ),
                     (
-                        "想重新来一遍",
-                        "到数据目录里删掉索引库（database 目录），再重新扫描即可；磁盘上的原始文件不受影响。",
+                        None,
+                        "想从头来一遍",
+                        "到数据目录里删掉 database 文件夹，再重新扫描；磁盘上的原始文件不受影响。",
                     ),
                     (
-                        "字太小或太大",
-                        "设置→界面字号，整界面按比例缩放，不用改系统缩放。",
+                        None,
+                        "字太大或太小",
+                        "设置 → 界面字号，整个界面按比例缩放，不用去改 Windows 的缩放。",
                     ),
                 ],
-            ),
+                shots: vec![],
+            },
         ];
 
         let mut col = div().flex().flex_col().gap(px(14.0));
-        // 顶部一句定性：先让人放心，它不动文件
+
+        // 顶部一句定性：先让人放心（它不动文件），再给一个直达入口
         col = col.child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .px(px(14.0))
-                .py(px(10.0))
+                .py(px(11.0))
                 .rounded(px(radius::LG))
                 .bg(theme.tint_brand)
                 .child(icons::icon(icons::g::CHAT, 16.0, theme.brand))
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(font::tsize(font::SMALL))
-                        .text_color(theme.text_2)
                         .child(
-                            "MWDC 只给文件建索引，不改名、不移动、不删除磁盘上的任何东西——所有操作都是你自己点的才发生。",
+                            div()
+                                .text_size(font::tsize(font::SMALL))
+                                .text_color(theme.text_1)
+                                .child(
+                                    "先记住一句：MWDC 只是给文件建了一份「目录」，它不改名、不搬走、不删掉你磁盘上的任何文件。",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(theme.text_3)
+                                .child(
+                                    "下面每一步都配了截图，照着点就行。截图里是演示用的示例文件，不是你电脑里的文件。",
+                                ),
                         ),
-                ),
-        );
-        for (title, rows) in chapters {
-            let mut items: Vec<AnyElement> = Vec::new();
-            for (index, (name, desc)) in rows.iter().enumerate() {
-                let show_jump = title == "上手三步" && index == 0;
-                let last = index + 1 == rows.len();
-                items.push(
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(14.0))
+                        .justify_center()
+                        .flex_shrink_0()
+                        .h(px(font::s(28.0)))
+                        .px(px(12.0))
+                        .rounded(px(radius::SM))
+                        .bg(theme.brand)
+                        .text_color(theme.on_brand)
+                        .text_size(font::tsize(font::CAPTION))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.brand_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.on_activity(Activity::Roots, cx)
+                        }))
+                        .child("去指定目录"),
+                ),
+        );
+
+        for ch in chapters {
+            let mut items: Vec<AnyElement> = Vec::new();
+            items.push(
+                div()
+                    .px(px(14.0))
+                    .pb(px(4.0))
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_3)
+                    .child(ch.lead)
+                    .into_any_element(),
+            );
+            for (no, name, desc) in &ch.rows {
+                items.push(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(12.0))
                         .px(px(14.0))
-                        .py(px(10.0))
-                        .when(!last, |el| {
-                            el.border_b_1().border_color(theme.line_soft)
+                        .py(px(9.0))
+                        .child(match no {
+                            Some(n) => div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .w(px(font::s(21.0)))
+                                .h(px(font::s(21.0)))
+                                .rounded(px(99.0))
+                                .bg(theme.tint_brand)
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(theme.brand)
+                                .child(*n)
+                                .into_any_element(),
+                            None => div()
+                                .flex_shrink_0()
+                                .w(px(font::s(21.0)))
+                                .into_any_element(),
                         })
                         .child(
                             div()
@@ -8032,33 +8209,107 @@ impl RootView {
                                         .child(*desc),
                                 ),
                         )
-                        .when(show_jump, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .h(px(font::s(26.0)))
-                                    .px(px(12.0))
-                                    .rounded(px(radius::SM))
-                                    .bg(theme.brand)
-                                    .text_color(theme.on_brand)
-                                    .text_size(font::tsize(font::CAPTION))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.brand_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.on_activity(Activity::Roots, cx)
-                                    }))
-                                    .child("去指定目录"),
-                            )
-                        })
                         .into_any_element(),
                 );
             }
-            col = col.child(widgets::setting_card(title, theme, items));
+            for (key, w, h, cap) in &ch.shots {
+                items.push(self.help_figure(*key, *w, *h, *cap, theme));
+            }
+            col = col.child(widgets::setting_card(
+                format!("{}、{}", ch.no, ch.title),
+                theme,
+                items,
+            ));
         }
+
         col.into_any_element()
+    }
+
+    /// 一张截图 + 一句图注：浅底框内居中，宽高按界面字号等比缩放。
+    fn help_figure(
+        &self,
+        key: &'static str,
+        w: f32,
+        h: f32,
+        caption: &'static str,
+        theme: crate::theme::Theme,
+    ) -> AnyElement {
+        let inner: AnyElement = match self.help_image(key) {
+            Some(img) => div()
+                .flex()
+                .flex_shrink_0()
+                .justify_center()
+                .w(px(font::s(w)))
+                .h(px(font::s(h)))
+                .overflow_hidden()
+                .child(
+                    gpui::img(img)
+                        .object_fit(ObjectFit::Contain)
+                        .w_full()
+                        .h_full(),
+                )
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(14.0))
+            .pt(px(6.0))
+            .pb(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .p(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.line)
+                    .child(inner),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(font::tsize(font::CAPTION))
+                    .text_color(theme.text_4)
+                    .child(caption),
+            )
+            .into_any_element()
+    }
+
+    /// 说明页里的截图：编译期内嵌，第一次用到时解码，之后复用（不拖慢启动）。
+    fn help_image(&self, key: &'static str) -> Option<Arc<gpui::Image>> {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<&'static str, Arc<gpui::Image>>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut guard = match cache.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(img) = guard.get(key) {
+            return Some(img.clone());
+        }
+        let bytes: &'static [u8] = match key {
+            "overview" => &include_bytes!("../../assets/help/help-overview.png")[..],
+            "paths" => &include_bytes!("../../assets/help/help-paths.png")[..],
+            "quick" => &include_bytes!("../../assets/help/help-quick.png")[..],
+            "menu" => &include_bytes!("../../assets/help/help-menu.png")[..],
+            "settings" => &include_bytes!("../../assets/help/help-settings.png")[..],
+            "perf" => &include_bytes!("../../assets/help/help-perf.png")[..],
+            _ => return None,
+        };
+        let img = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            bytes.to_vec(),
+        ));
+        guard.insert(key, img.clone());
+        Some(img)
     }
 
     // ------------------------------------------------------------ 渲染：浮层
