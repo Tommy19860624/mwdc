@@ -30,8 +30,11 @@ network, never uploads anything, and has no telemetry.**
 
 | File | What it is | Who it's for |
 | --- | --- | --- |
-| **[MWDC-Setup-4.0.15.exe](dist/MWDC-Setup-4.0.15.exe)** | Installer, 22.37 MB | **Recommended.** Start-menu / desktop shortcuts, proper uninstall entry in Settings → Apps |
-| [MWDC.exe](dist/MWDC.exe) | Portable single exe, 22.00 MB | No install. Copy anywhere or onto a USB stick and run |
+| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | Installer, 22.37 MB | **Recommended.** Start-menu / desktop shortcuts, proper uninstall entry in Settings → Apps |
+| [MWDC.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC.exe) | Portable single exe, 22.00 MB | No install. Copy anywhere or onto a USB stick and run |
+
+> Both links keep the same file name and **always point at the latest release**.
+> Older versions and per-version notes are on the [Releases](https://github.com/Tommy19860624/mwdc/releases) page.
 
 Neither file needs .NET, the VC++ runtime, or WebView2 — just double-click.
 
@@ -145,16 +148,22 @@ ship with the same number.
 
 ## License
 
-**The software is free to use** — personally and inside any organization, unlimited machines,
-no license key, no account.
+**Free to use** — personally or inside any organization, unlimited machines, no license key,
+no account. Passing a copy to a colleague, promoting it internally, writing about it or making
+videos about it: all fine, no need to ask.
 
-The source is published so that people can **read what it actually does** (intranet and restricted
+**Two things need written permission** (permission is free of charge, but it must exist on paper —
+email ym_aspnet@outlook.com):
+
+- **Commercial use**: reselling, paid services built on it, embedding it in a commercial product,
+  or shipping it as part of a client deliverable.
+- **Rebranding / redistribution**: publishing modified builds, repackaging, renaming, re-releasing,
+  or distributing it on mirrors and app stores.
+
+The source is published so people can **read what it actually does** (intranet and restricted
 environments usually require a code review before installation). It is *not* an open-source license:
-you may read, learn, file issues and send pull requests, but you may **not** repackage or redistribute
-it, publish a renamed build, or ship it as part of another product. Full terms in [LICENSE](LICENSE).
-
-Explicitly allowed: install and use it long-term on any number of Windows machines, promote it inside
-your company, write about it or make videos about it (just link back to this repository).
+you may read, learn, file issues and send pull requests, but copyright notices and attribution must
+stay intact. Full terms in [LICENSE](LICENSE).
 
 ---
 
