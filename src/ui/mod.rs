@@ -174,6 +174,8 @@ pub enum Entry {
     Home,
     Recent,
     All,
+    /// 4.0.14：搜索结果页（顶部搜索框回车或两个搜索按钮进入），左右两栏。
+    Search,
     Type(String),
     Folder(String),
     Drive(String),
@@ -191,6 +193,7 @@ impl Entry {
             Entry::Home => "home".into(),
             Entry::Recent => "recent".into(),
             Entry::All => "all".into(),
+            Entry::Search => "search".into(),
             Entry::Type(t) => format!("type:{t}"),
             Entry::Folder(p) => format!("folder:{p}"),
             Entry::Drive(d) => format!("drive:{d}"),

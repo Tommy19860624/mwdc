@@ -34,6 +34,140 @@ use super::icons;
 use super::widgets::{self, empty_state, type_icon, DivClickExt};
 use super::{human_size, human_time, split_snippet, type_kind, Activity, Entry, ViewMode};
 
+/// 4.0.14：标题栏的「文件搜索 / 全文搜索」小按钮。
+/// 激活态用品牌色底，未激活跟搜索框同色（surface_4），保证两个按钮像一组分段控件。
+fn search_mode_button(
+    theme: Theme,
+    glyph: &'static str,
+    label: &'static str,
+    active: bool,
+    tip_text: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let (bg, fg, border) = if active {
+        (theme.brand_weak, theme.brand, theme.brand_line)
+    } else {
+        (theme.surface_4, theme.text_3, theme.line)
+    };
+    let hover_bg = if active { theme.brand_weak } else { theme.surface };
+    div()
+        .id(SharedString::from(format!("search-mode-{label}")))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(font::s(28.0)))
+        .px(px(9.0))
+        .flex_shrink_0()
+        .rounded(px(radius::SM))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .cursor_pointer()
+        .tooltip(widgets::tip(SharedString::from(tip_text), theme))
+        .hover(move |s| s.bg(hover_bg).border_color(theme.line_strong))
+        .on_click(on_click)
+        .child(icons::icon(glyph, 13.0, fg))
+        .child(
+            div()
+                .text_size(font::tsize(font::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(label),
+        )
+}
+
+/// 4.0.14：搜索结果页的栏头（图标 + 名称 + 计数胶囊）。激活栏文字用品牌色。
+fn search_col_head(
+    theme: Theme,
+    glyph: &'static str,
+    label: &'static str,
+    count: usize,
+    active: bool,
+    tip_text: &'static str,
+) -> impl IntoElement {
+    let fg = if active { theme.brand } else { theme.text_2 };
+    div()
+        .id(SharedString::from(format!("search-col-{label}")))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(font::s(32.0)))
+        .px(px(12.0))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme.line_soft)
+        .tooltip(widgets::tip(SharedString::from(tip_text), theme))
+        .child(icons::icon(glyph, 13.0, fg))
+        .child(
+            div()
+                .text_size(font::tsize(font::SMALL))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(fg)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_w(px(20.0))
+                .h(px(font::s(18.0)))
+                .px(px(5.0))
+                .rounded(px(radius::SM))
+                .bg(if active { theme.brand_weak } else { theme.surface_4 })
+                .text_size(font::tsize(font::CAPTION))
+                .text_color(if active { theme.brand } else { theme.text_4 })
+                .child(format!("{count}")),
+        )
+}
+
+/// 4.0.14：搜索页两栏各自的滚动条（与主列表同一套跟手滑轨口径）。
+/// 主列表用的是 list_scaffold，但那里带一个共享的宽度探针，两栏并排会互相打架，
+/// 所以这里只画滚动条，不挂探针。
+fn search_list_scrollbar(state: gpui::ListState, theme: Theme) -> impl IntoElement {
+    let bar_state = state;
+    widgets::mask_quad(move |window| {
+        let view = bar_state.viewport_bounds();
+        let max = bar_state.max_offset_for_scrollbar();
+        if max.y <= px(0.5) || view.size.height <= px(0.0) {
+            return;
+        }
+        let content_h = view.size.height + max.y;
+        let mut thumb = view.size.height * (view.size.height / content_h);
+        if thumb < px(32.0) {
+            thumb = px(32.0);
+        }
+        if thumb > view.size.height {
+            thumb = view.size.height;
+        }
+        let offset = -bar_state.scroll_px_offset_for_scrollbar().y;
+        let travel = view.size.height - thumb;
+        let top = if max.y > px(0.0) {
+            travel * ((offset / max.y).clamp(0.0, 1.0))
+        } else {
+            px(0.0)
+        };
+        let w = px(8.0);
+        let origin = gpui::point(
+            view.origin.x + view.size.width - w - px(3.0),
+            view.origin.y + top + px(2.0),
+        );
+        let size = gpui::size(w, (thumb - px(4.0)).max(px(24.0)));
+        window.paint_quad(gpui::quad(
+            gpui::Bounds::new(origin, size),
+            px(4.0),
+            theme.scrollbar,
+            px(0.0),
+            gpui::transparent_black(),
+            gpui::BorderStyle::default(),
+        ));
+    })
+}
+
 pub struct RootView {
     state: Arc<AppState>,
     theme: Theme,
@@ -199,16 +333,18 @@ pub struct RootView {
     /// None 表示已经结束、不再参与渲染
     splash_start: Option<Instant>,
 
-    /// 快速搜索浮层（Ctrl+F1）：独立输入框与结果，不打断主列表的查询条件
-    pub quick_open: bool,
-    quick_input: Entity<TextInput>,
+    /// 搜索结果页（4.0.14）：原来 Ctrl+F1 浮层里的两套结果搬到内容区两栏。
+    /// 顶部搜索框回车、或标题栏「文件搜索 / 全文搜索」两个按钮进入本页。
     quick_keyword: String,
     quick_results: Vec<FileItem>,
     quick_hits: Vec<(FileItem, String)>,
     quick_selected: usize,
-    /// 当前页签：0 = 名称命中，1 = 正文命中
+    /// 当前激活栏：0 = 文件（名称命中），1 = 全文（正文命中）
     quick_tab: usize,
-    /// 调试用：启动后自动打开快速搜索并填入关键词（MWDC_QUICK=关键词），方便截图核对
+    /// 两栏各自的虚拟列表（结果上限可到 500，必须虚拟化，否则滚动掉帧）
+    search_files_state: gpui::ListState,
+    search_hits_state: gpui::ListState,
+    /// 调试用：启动后直接进搜索结果页（MWDC_QUICK=关键词）
     pending_quick: Option<String>,
     /// 调试用：启动后把主搜索框填好（MWDC_KEYWORD=关键词），用于核对主搜索过滤链路
     pending_keyword: Option<String>,
@@ -391,8 +527,7 @@ impl Dialog {
 
 impl RootView {
     pub fn new(state: Arc<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let keyword_input = cx.new(|cx| TextInput::new("搜索文件名…", cx));
-        let quick_input = cx.new(|cx| TextInput::new("输入文件名或内容，回车打开…", cx));
+        let keyword_input = cx.new(|cx| TextInput::new("搜索文件名或内容，回车搜索…", cx));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -565,13 +700,13 @@ impl RootView {
             status_at: Instant::now(),
             splash_start: Some(Instant::now()),
             focus_handle,
-            quick_open: false,
-            quick_input,
             quick_keyword: String::new(),
             quick_results: Vec::new(),
             quick_hits: Vec::new(),
             quick_selected: 0,
         quick_tab: 0,
+        search_files_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.0)),
+        search_hits_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.0)),
         pending_quick: std::env::var("MWDC_QUICK").ok().filter(|v| !v.trim().is_empty()),
         pending_keyword: std::env::var("MWDC_KEYWORD").ok().filter(|v| !v.trim().is_empty()),
         pending_search: std::env::var("MWDC_SEARCH").ok().filter(|v| !v.trim().is_empty()),
@@ -1447,7 +1582,7 @@ impl RootView {
                 Activity::Roots
             }
             Entry::Home | Entry::Recent | Entry::All | Entry::Type(_) | Entry::Folder(_)
-            | Entry::Drive(_) => Activity::Recent,
+            | Entry::Drive(_) | Entry::Search => Activity::Recent,
             Entry::Software(_) => Activity::Software,
             Entry::Category(_) => Activity::Categories,
             Entry::OrganizeDuplicates | Entry::OrganizeVersions => Activity::Organize,
@@ -1466,34 +1601,15 @@ impl RootView {
         self.reload(cx);
     }
 
-    /// 顶部搜索框回车：记账（最近 100 条）→ 不管当前停在哪个界面，都切到
-    /// 「最近访问」那一套列表界面，并把关键词作为全库搜索条件重新查询。
+    /// 顶部搜索框回车：记账（最近 100 条）→ 进搜索结果页，两栏同时出结果
+    /// （左栏按文件名、右栏按正文）。激活哪一栏沿用上次的模式。
     fn submit_search(&mut self, cx: &mut Context<Self>) {
         let kw = self.keyword_input.read(cx).value().trim().to_string();
         if kw.is_empty() {
             return;
         }
-        // 历史：去重后插到最前，只留 100 条；写盘但不弹 toast（每次搜索都弹太吵）
-        self.search_history.retain(|k| k != &kw);
-        self.search_history.insert(0, kw.clone());
-        self.search_history.truncate(100);
-        let patch = serde_json::json!({ "searchHistory": self.search_history });
-        if services::patch_config(patch, &self.state).is_ok() {
-            self.config = services::get_config(&self.state);
-        }
-        self.keyword = kw;
-        // 前进后退栈跟着记一笔，回退时能回到原来那个界面
-        if !matches!(self.entry, Entry::Home | Entry::Recent | Entry::All) {
-            self.history.truncate(self.history_at + 1);
-            self.history.push(Entry::Recent);
-            self.history_at = self.history.len() - 1;
-        }
-        self.entry = Entry::Recent;
-        self.activity = Activity::Recent;
-        self.selected_id = None;
-        self.detail = None;
-        self.menu = None;
-        self.reload(cx);
+        let mode = self.quick_tab;
+        self.open_search(kw, mode, cx);
     }
 
     /// 点搜索历史里的某一条：把词填回搜索框，再走一次与回车完全相同的提交
@@ -1569,36 +1685,19 @@ impl RootView {
             }
         }
 
-        // MWDC_QUICK=关键词：启动首帧就把快速搜索打开并填好词（仅用于截图核对）
+        // MWDC_QUICK=关键词：启动首帧直接进搜索结果页并填好词（仅用于截图核对）
         if let Some(keyword) = self.pending_quick.take() {
-            self.quick_open = true;
-            self.quick_keyword = keyword.clone();
-            let input = self.quick_input.clone();
-            input.update(cx, |input, cx| input.set_value(keyword, window, cx));
-            self.run_quick_query();
+            let input = self.keyword_input.clone();
+            input.update(cx, |input, cx| input.set_value(keyword.clone(), window, cx));
+            self.open_search(keyword, 0, cx);
             dirty = true;
-            // MWDC_QUICK_REOPEN=秒数（默认 2）：稍后再走一次与 Ctrl+F1 完全相同的事件，
-            // 用来核对"再次唤醒保留上次关键字与结果"（本机 shell 无法注入前台按键，只能这样验）
-            if let Ok(raw) = std::env::var("MWDC_QUICK_REOPEN") {
-                let secs: u64 = raw.trim().parse().unwrap_or(2);
-                cx.spawn_in(window, async move |_this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(secs))
-                        .await;
-                    crate::bus::emit(crate::bus::Event::OpenQuickSearch);
-                })
-                .detach();
-            }
         }
 
-        // MWDC_KEYWORD=关键词：启动首帧把主搜索框填好并查一次（仅用于截图核对主搜索链路）
+        // MWDC_KEYWORD=关键词：启动首帧只在搜索框里放好词、不提交（模拟"打了字还没回车"），
+        // 用来核对 4.0.15 之后输入不会再把当前页顶成搜索结果页
         if let Some(keyword) = self.pending_keyword.take() {
             let input = self.keyword_input.clone();
             input.update(cx, |input, cx| input.set_value(keyword.clone(), window, cx));
-            self.keyword = keyword;
-            if !matches!(self.entry, Entry::Settings(_) | Entry::Hotkeys) {
-                self.reload(cx);
-            }
             dirty = true;
         }
 
@@ -1625,7 +1724,8 @@ impl RootView {
                     dirty = true;
                 }
                 bus::Event::OpenQuickSearch => {
-                    self.open_quick(window, cx);
+                    // 4.0.14：Ctrl+F1 不再弹浮层，改为唤出整窗 + 聚焦顶部搜索框
+                    self.focus_search(window, cx);
                     dirty = true;
                 }
                 bus::Event::ShowMainWindow => {
@@ -1645,20 +1745,15 @@ impl RootView {
             }
         }
 
-        // 主搜索框：输入即查（300ms 轮询天然带节流）
+        // 主搜索框：4.0.15 起不再"输入即改页面"。
+        // 老做法是打一个字就把当前页（比如「图片」分类）重载成一张"搜索结果"列表页，
+        // 回车后再跳到双栏搜索页——同一个动作换两次页，看着像两个不同的搜索结果页。
+        // 现在输入只留在输入框里，回车或点「文件搜索 / 全文搜索」才进搜索结果页；
+        // 已经在搜索结果页上时，改词就地重算左右两栏（300ms 轮询天然带节流）。
         let typed = self.keyword_input.read(cx).value();
-        if typed != self.keyword {
-            self.keyword = typed;
-            if !matches!(self.entry, Entry::Settings(_) | Entry::Hotkeys) {
-                self.reload(cx);
-                dirty = true;
-            }
-        }
-
-        // 快速搜索：输入后同时查文件名与正文索引
-        let quick_typed = self.quick_input.read(cx).value();
-        if quick_typed != self.quick_keyword {
-            self.quick_keyword = quick_typed;
+        if self.entry == Entry::Search && typed != self.keyword {
+            self.keyword = typed.clone();
+            self.quick_keyword = typed;
             self.run_quick_query();
             dirty = true;
         }
@@ -1735,16 +1830,18 @@ impl RootView {
         }
     }
 
+    /// 搜索结果页的两栏查询：左栏按文件名、右栏按正文（全文索引）。
+    /// 两栏共用一个上限配置 quickLimit（默认 30，5~500 可调）。
     fn run_quick_query(&mut self) {
         let keyword = self.quick_keyword.trim().to_string();
         if keyword.is_empty() {
             self.quick_results.clear();
             self.quick_hits.clear();
             self.quick_selected = 0;
+            self.search_files_state.reset(0);
+            self.search_hits_state.reset(0);
             return;
         }
-        // 4.0.11：结果上限不再写死（原来名称命中 30、正文命中 20），改成配置项 quickLimit。
-        // 两个页签共用同一个上限，改动即时生效，改完再按一次 Ctrl+F1 就是新数量。
         let limit = self.cfg_i64("quickLimit", 30).clamp(5, 500);
         let (from, to) = (None, None);
         let (items, _) = match services::search_files(
@@ -1767,43 +1864,78 @@ impl RootView {
             .map(|hit| (hit.file, hit.snippet))
             .collect();
         self.quick_selected = 0;
-        // 有一侧空了就自动落到有结果的那一侧，避免打开弹框看到空白
-        self.quick_tab = if self.quick_results.is_empty() && !self.quick_hits.is_empty() {
-            1
-        } else {
-            0
-        };
+        self.search_files_state.reset(self.quick_results.len());
+        self.search_hits_state.reset(self.quick_hits.len());
+    }
+
+    /// 进入搜索结果页：带关键词与期望的激活栏（0 文件 / 1 全文）。
+    /// 两栏都会查，激活栏只决定"哪一栏是当前栏"（回车打开谁、哪栏高亮）。
+    fn open_search(&mut self, keyword: String, mode: usize, cx: &mut Context<Self>) {
+        let kw = keyword.trim().to_string();
+        if kw.is_empty() {
+            return;
+        }
+        // 历史：去重后插到最前，只留 100 条
+        self.search_history.retain(|k| k != &kw);
+        self.search_history.insert(0, kw.clone());
+        self.search_history.truncate(100);
+        let patch = serde_json::json!({ "searchHistory": self.search_history });
+        if services::patch_config(patch, &self.state).is_ok() {
+            self.config = services::get_config(&self.state);
+        }
+        // 前进后退栈记一笔，回退能回到原来那个界面
+        if self.entry != Entry::Search {
+            self.history.truncate(self.history_at + 1);
+            self.history.push(self.entry.clone());
+            self.history_at = self.history.len() - 1;
+        }
+        self.entry = Entry::Search;
+        self.activity = Activity::Recent;
+        self.quick_keyword = kw.clone();
+        self.keyword = kw;
+        self.quick_tab = mode.min(1);
+        self.selected_id = None;
+        self.detail = None;
+        self.detail_visible = false;
+        self.menu = None;
+        self.run_quick_query();
+        // 期望的那一栏没有结果、另一栏有，就自动落到有结果的那栏
+        if self.quick_tab == 0 && self.quick_results.is_empty() && !self.quick_hits.is_empty() {
+            self.quick_tab = 1;
+        } else if self.quick_tab == 1 && self.quick_hits.is_empty() && !self.quick_results.is_empty()
+        {
+            self.quick_tab = 0;
+        }
+        self.reload(cx);
     }
 
     // ------------------------------------------------------------ 交互
 
-    fn open_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Ctrl+F1 是系统级全局热键：窗口可能在托盘里、最小化或在别的程序后面，
-        // 先把原生窗口恢复并置前，浮层才真的看得见。
+    /// Ctrl+F1 / 标题栏搜索按钮：把整窗唤出并把焦点放进顶部搜索框（不再弹浮层）。
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 全局热键触发时窗口可能在托盘、最小化或在别的程序后面，先恢复并置前
         crate::shell::show_main_window();
-        self.quick_open = true;
-        self.quick_selected = 0;
-        // 上次的关键字与结果原样保留：再次唤醒不是"重开一次空搜索"（设计文档 3.7.2）
-        let kept = self.quick_keyword.clone();
-        let input = self.quick_input.clone();
-        if input.read(cx).value() != kept {
-            input.update(cx, |input, cx| input.set_value(kept.clone(), window, cx));
-        }
-        if !kept.trim().is_empty() {
-            // 两次唤醒之间文件可能变了，按同一关键字重跑一次，数量与顺序保持最新
-            let keep_tab = self.quick_tab;
-            self.run_quick_query();
-            let tab_alive = if keep_tab == 0 {
-                !self.quick_results.is_empty()
-            } else {
-                !self.quick_hits.is_empty()
-            };
-            if tab_alive {
-                self.quick_tab = keep_tab;
+        let input = self.keyword_input.clone();
+        // 保留上次输入：再次唤醒不是"重开一次空搜索"
+        if self.entry == Entry::Search && !self.quick_keyword.trim().is_empty() {
+            if input.read(cx).value() != self.quick_keyword {
+                let kept = self.quick_keyword.clone();
+                input.update(cx, |input, cx| input.set_value(kept, window, cx));
             }
         }
         self.focus_entity(&input, window, cx);
         cx.notify();
+    }
+
+    /// 标题栏两个搜索按钮：取搜索框里的词，进搜索结果页并激活对应一栏。
+    fn search_from_box(&mut self, mode: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let kw = self.keyword_input.read(cx).value().trim().to_string();
+        if !kw.is_empty() {
+            self.open_search(kw, mode, cx);
+        }
+        // 焦点留在搜索框：点完按钮还能接着改词
+        let input = self.keyword_input.clone();
+        self.focus_entity(&input, window, cx);
     }
 
     fn focus_entity(
@@ -2685,6 +2817,7 @@ impl RootView {
             Entry::Home => "首页".into(),
             Entry::Recent => "最近访问".into(),
             Entry::All => "全部文件".into(),
+            Entry::Search => "搜索结果".into(),
             Entry::Type(t) => format!("类型：{}", type_label(t)),
             Entry::Folder(p) | Entry::Drive(p) => std::path::Path::new(p)
                 .file_name()
@@ -2749,6 +2882,7 @@ impl RootView {
             Entry::Home => "最近创建与修改的文件，按日期分组".into(),
             Entry::Recent => "你最近打开过的文件".into(),
             Entry::All => "索引内全部文件".into(),
+            Entry::Search => "左栏文件名命中，右栏正文命中".into(),
             Entry::Type(_) => "按文件类型筛选".into(),
             Entry::Folder(p) | Entry::Drive(p) => p.clone(),
             Entry::Software(_) => "该软件的文件存储目录".into(),
@@ -2898,7 +3032,12 @@ impl RootView {
                                 let input = this.keyword_input.clone();
                                 input.update(cx, |input, cx| input.clear(window, cx));
                                 this.keyword.clear();
-                                this.reload(cx);
+                                // 在搜索结果页上清空 = 把两栏清空；在别的页上清空只清框，不动页面
+                                if this.entry == Entry::Search {
+                                    this.quick_keyword.clear();
+                                    this.run_quick_query();
+                                }
+                                cx.notify();
                             }),
                         )
                         .into_any_element()
@@ -2913,35 +3052,28 @@ impl RootView {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
+                // 4.0.14：搜索框后面两个按钮「文件搜索 / 全文搜索」，
+                // 点哪一栏就进搜索结果页并激活那一栏（取代原来的 Ctrl+F1 浮层按钮）
                 div()
-                    .id("titlebar-quick-btn")
+                    .id("titlebar-search-modes")
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .h(px(font::s(28.0)))
-                    .px(px(9.0))
+                    .gap(px(4.0))
                     .flex_shrink_0()
-                    .rounded(px(radius::SM))
-                    .bg(theme.surface_4)
-                    .border_1()
-                    .border_color(theme.line)
-                    .cursor_pointer()
-                    .tooltip(widgets::tip(
-                        SharedString::from("全局搜索：Ctrl+F1（窗口在托盘或最小化时也能唤出）"),
-                        theme,
-                    ))
-                    .hover(move |s| s.bg(theme.surface).border_color(theme.line_strong))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_quick(window, cx);
-                    }))
-                    .child(icons::icon(icons::g::SEARCH, 13.0, theme.text_3))
-                    .child(
-                        div()
-                            .text_size(font::tsize(font::CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_3)
-                            .child("Ctrl+F1"),
-                    ),
+                    .child({
+                        let on_search_page = self.entry == Entry::Search;
+                        let active = on_search_page && self.quick_tab == 0;
+                        search_mode_button(theme, icons::g::PAGE, "文件搜索", active, "按文件名搜索（Ctrl+F1 唤出并聚焦搜索框）", cx.listener(|this, _, window, cx| {
+                            this.search_from_box(0, window, cx);
+                        }))
+                    })
+                    .child({
+                        let on_search_page = self.entry == Entry::Search;
+                        let active = on_search_page && self.quick_tab == 1;
+                        search_mode_button(theme, icons::g::SEARCH, "全文搜索", active, "按文件正文搜索（需先建立全文索引）", cx.listener(|this, _, window, cx| {
+                            this.search_from_box(1, window, cx);
+                        }))
+                    }),
             )
             .child(
                 div()
@@ -4135,7 +4267,526 @@ impl RootView {
         if self.entry == Entry::Hotkeys {
             return self.render_hotkeys(cx).into_any_element();
         }
+        if self.entry == Entry::Search {
+            return self.render_search_page(cx).into_any_element();
+        }
         self.content_body(cx).into_any_element()
+    }
+
+    /// 4.0.14 搜索结果页：左栏「文件（名称命中）」+ 右栏「全文（正文命中）」。
+    /// 两栏同时展示、各自独立滚动；激活栏决定回车打开谁，栏头有计数与点选切换。
+    fn render_search_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let kw = self.quick_keyword.trim().to_string();
+
+        // 顶部工具条：标题 + 两个激活栏切换 + 结果上限说明
+        let mut head = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(18.0))
+            .py(px(8.0))
+            .flex_shrink_0()
+            .bg(theme.surface)
+            .border_b_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icons::icon(icons::g::SEARCH, 15.0, theme.text_3))
+                    .child(
+                        div()
+                            .text_size(font::tsize(font::H2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_1)
+                            .child(format!("搜索“{kw}”")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(font::tsize(font::CAPTION))
+                    .text_color(theme.text_4)
+                    .child(format!(
+                        "文件 {} · 全文 {}（每栏上限 {}）",
+                        self.quick_results.len(),
+                        self.quick_hits.len(),
+                        self.cfg_i64("quickLimit", 30).clamp(5, 500)
+                    )),
+            );
+
+        let mut cols = div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap(px(1.0));
+        // 两栏之间一条竖分隔线（用背景色差一像素，不用 border 免得两栏宽度不同）
+        cols = cols
+            .child(self.render_search_col_files(cx))
+            .child(div().w(px(1.0)).flex_shrink_0().bg(theme.line))
+            .child(self.render_search_col_hits(cx));
+
+        if kw.is_empty() {
+            head = head.child(
+                div()
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_4)
+                    .child("在顶部搜索框输入关键词后回车"),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .bg(theme.surface_2)
+            .child(head)
+            .child(self.render_history_strip(cx))
+            .child(cols)
+    }
+
+    /// 4.0.15：搜索结果页顶部的搜索历史条（横向胶囊，最近 12 条 + 清空）。
+    /// 原来那一条 150 宽的纵向历史栏挂在旧"搜索结果"列表页左侧；输入不再自动跳页之后，
+    /// 这个入口搬到搜索页顶部，保持"点一条就能换着搜"的能力，也不占两栏的宽度。
+    fn render_history_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.search_history.is_empty() {
+            return div().into_any_element();
+        }
+        let theme = self.theme;
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(18.0))
+            .py(px(6.0))
+            .flex_shrink_0()
+            .bg(theme.surface_2)
+            .border_b_1()
+            .border_color(theme.line_soft)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(font::tsize(font::CAPTION))
+                    .text_color(theme.text_4)
+                    .child("搜索历史"),
+            );
+
+        for (index, keyword) in self.search_history.iter().take(12).enumerate() {
+            let text = keyword.clone();
+            let active = keyword.as_str() == self.quick_keyword.trim();
+            let group = SharedString::from(format!("hist-strip-{index}"));
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("hist-chip-{index}")))
+                    .group(group.clone())
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h(px(font::s(22.0)))
+                    .pl(px(7.0))
+                    .pr(px(4.0))
+                    .flex_shrink_0()
+                    .max_w(px(font::s(220.0)))
+                    .rounded(px(radius::SM))
+                    .bg(if active { theme.brand_weak } else { theme.surface })
+                    .border_1()
+                    .border_color(if active { theme.brand_line } else { theme.line })
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("hist-chip-label-{index}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .min_w(px(0.0))
+                            .cursor_pointer()
+                            .text_size(font::tsize(font::SMALL))
+                            .text_color(if active { theme.brand } else { theme.text_2 })
+                            .tooltip(widgets::tip(SharedString::from(text.clone()), theme))
+                            .hover(move |s| s.text_color(theme.text_1))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_search_history(text.clone(), window, cx)
+                            }))
+                            .child(icons::icon(
+                                icons::g::HISTORY,
+                                10.0,
+                                if active { theme.brand } else { theme.text_4 },
+                            ))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(keyword.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .opacity(0.25)
+                            .group_hover(group, |s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("hist-chip-del-{index}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(font::s(14.0)))
+                                    .h(px(font::s(14.0)))
+                                    .rounded(px(radius::SM))
+                                    .cursor_pointer()
+                                    .tooltip(widgets::tip(SharedString::from("删除这条记录"), theme))
+                                    .hover(move |s| s.bg(theme.surface_3))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_search_history(index, cx)
+                                    }))
+                                    .child(icons::icon(icons::g::CLOSE, 9.0, theme.text_4)),
+                            ),
+                    ),
+            );
+        }
+
+        row = row.child(
+            div()
+                .id("hist-strip-clear")
+                .flex_shrink_0()
+                .h(px(font::s(22.0)))
+                .px(px(6.0))
+                .flex()
+                .items_center()
+                .rounded(px(radius::SM))
+                .text_size(font::tsize(font::CAPTION))
+                .text_color(theme.text_4)
+                .cursor_pointer()
+                .tooltip(widgets::tip(SharedString::from("清空搜索历史"), theme))
+                .hover(move |s| s.bg(theme.surface_hover).text_color(theme.text_1))
+                .on_click(cx.listener(|this, _, _, cx| this.clear_search_history(cx)))
+                .child("清空"),
+        );
+
+        row.into_any_element()
+    }
+
+    /// 搜索页左栏：文件（按文件名命中）
+    fn render_search_col_files(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let active = self.quick_tab == 0;
+        let total = self.quick_results.len();
+        let state = self.search_files_state.clone();
+        let list = gpui::list(
+            state,
+            cx.processor(move |this, ix: usize, window, cx| {
+                let Some(item) = this.quick_results.get(ix) else {
+                    return div().into_any_element();
+                };
+                let item = item.clone();
+                let selected = this.selected_id == Some(item.id);
+                let row_item = item.clone();
+                div()
+                    .id(SharedString::from(format!("sr-file-{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .h(px(font::s(40.0)))
+                    .w_full()
+                    .px(px(14.0))
+                    .flex_shrink_0()
+                    .when(selected, |s| s.bg(this.theme.tint_brand))
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .cursor_pointer()
+                    .child(if item.is_directory {
+                        widgets::folder_icon(18.0).into_any_element()
+                    } else {
+                        type_icon(&item.extension, 18.0).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(font::tsize(font::BODY))
+                            .text_color(theme.text_1)
+                            .child(item.file_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(220.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .text_size(font::tsize(font::CAPTION))
+                            .text_color(theme.text_4)
+                            .child(item.parent_path.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.quick_tab = 0;
+                        this.open_search_item(&row_item, window, cx);
+                    }))
+                    .into_any_element()
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.0))
+        .py(px(6.0));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .bg(theme.surface)
+            .when(active, |s| s.border_t_2().border_color(theme.brand))
+            .child(search_col_head(
+                theme,
+                icons::g::PAGE,
+                "文件",
+                total,
+                active,
+                "按文件名命中的文件，点一行打开",
+            ))
+            .child(if total == 0 {
+                div()
+                    .px(px(14.0))
+                    .py(px(14.0))
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_4)
+                    .child("没有文件名命中的条目")
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(list.into_any_element())
+                    .child(search_list_scrollbar(self.search_files_state.clone(), theme))
+                    .into_any_element()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.quick_tab != 0 {
+                    this.quick_tab = 0;
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// 搜索页右栏：全文（按正文命中，带命中片段）
+    fn render_search_col_hits(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let active = self.quick_tab == 1;
+        let total = self.quick_hits.len();
+        let state = self.search_hits_state.clone();
+        let keyword = self.quick_keyword.trim().to_string();
+        // 命中关键字高亮：浅色底淡紫、暗色底提亮
+        let hl_bg = if theme.dark {
+            gpui::rgba(0x8b5cf64d)
+        } else {
+            gpui::rgba(0x7c3aed26)
+        };
+        let hl_text = theme.purple;
+        let list = gpui::list(
+            state,
+            cx.processor(move |this, ix: usize, window, cx| {
+                let Some((file, snippet)) = this.quick_hits.get(ix).cloned() else {
+                    return div().into_any_element();
+                };
+                let row_item = file.clone();
+                let selected = this.selected_id == Some(file.id);
+                let (before, hit, after) = split_snippet(&snippet, &keyword);
+                div()
+                    .id(SharedString::from(format!("sr-hit-{ix}")))
+                    .flex()
+                    .items_start()
+                    .gap(px(9.0))
+                    .w_full()
+                    .py(px(8.0))
+                    .px(px(14.0))
+                    .flex_shrink_0()
+                    .when(selected, |s| s.bg(theme.tint_brand))
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(1.0))
+                            .child(type_icon(&file.extension, 18.0).into_any_element()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(font::tsize(font::BODY))
+                                    .text_color(theme.text_1)
+                                    .child(file.file_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .gap(px(0.0))
+                                    .text_size(font::tsize(font::SMALL))
+                                    .text_color(theme.text_3)
+                                    .child(
+                                        div()
+                                            .flex_shrink_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(before),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(2.0))
+                                            .rounded(px(radius::SM))
+                                            .bg(hl_bg)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(hl_text)
+                                            .child(hit),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(after),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(150.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .pt(px(1.0))
+                            .text_size(font::tsize(font::CAPTION))
+                            .text_color(theme.text_4)
+                            .child(file.parent_path.clone()),
+                    )
+                    // 「看上下文」：命中段前后各 3 段（原浮层里的入口，搬到搜索页右栏行尾）
+                    .child({
+                        let ctx_file = file.clone();
+                        let ctx_kw = keyword.clone();
+                        div()
+                            .id(SharedString::from(format!("sr-ctx-{ix}")))
+                            .flex_shrink_0()
+                            .w(px(font::s(22.0)))
+                            .h(px(font::s(22.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(radius::SM))
+                            .cursor_pointer()
+                            .tooltip(widgets::tip(
+                                SharedString::from("看命中上下文：命中段前后各 3 段"),
+                                theme,
+                            ))
+                            .hover(move |s| s.bg(theme.surface_3))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.quick_tab = 1;
+                                this.open_hit_context(&ctx_file, &ctx_kw, cx);
+                            }))
+                            .child(icons::icon(icons::g::INFO, 12.0, theme.text_4))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.quick_tab = 1;
+                        this.open_search_item(&row_item, window, cx);
+                    }))
+                    .into_any_element()
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.0))
+        .py(px(6.0));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .bg(theme.surface)
+            .when(active, |s| s.border_t_2().border_color(theme.brand))
+            .child(search_col_head(
+                theme,
+                icons::g::SEARCH,
+                "全文",
+                total,
+                active,
+                "按正文命中的条目，点一行打开",
+            ))
+            .child(if total == 0 {
+                div()
+                    .px(px(14.0))
+                    .py(px(14.0))
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_4)
+                    .child(
+                        "没有正文命中的条目（word / excel / ppt / pdf / md / txt / log 需先预热正文索引）",
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(list.into_any_element())
+                    .child(search_list_scrollbar(self.search_hits_state.clone(), theme))
+                    .into_any_element()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.quick_tab != 1 {
+                    this.quick_tab = 1;
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// 搜索结果里点一行 / 回车：目录则跳进去，文件则交给系统打开并选中
+    fn open_search_item(&mut self, item: &FileItem, window: &mut Window, cx: &mut Context<Self>) {
+        if item.is_directory {
+            // 从搜索结果点进目录：把搜索词一起清掉，进的应该是这个目录的全部内容，
+            // 否则会带着关键词进去又显示"没有匹配的文件"。
+            let input = self.keyword_input.clone();
+            input.update(cx, |input, cx| input.clear(window, cx));
+            self.keyword.clear();
+            self.navigate(Entry::Folder(item.current_path.clone()), cx);
+            return;
+        }
+        let _ = services::open_file(item.current_path.clone());
+        self.selected_id = Some(item.id);
+        // 查不到详情就保持抽屉收起，避免空详情
+        self.detail = services::get_file_detail(item.id, &self.state)
+            .ok()
+            .flatten();
+        self.detail_visible = self.detail.is_some();
+        cx.notify();
     }
 
     /// 图标图例：把用到的码点连同字形、名称一起铺出来，肉眼核对有没有方框
@@ -6726,8 +7377,8 @@ impl RootView {
                         )
                         .into_any_element(),
                         widgets::setting_row(
-                            "全局搜索结果上限",
-                            "Ctrl+F1 浮层里「名称命中 / 正文命中」各最多列多少条",
+                            "搜索结果上限",
+                            "顶部搜索（回车 / 文件搜索 / 全文搜索）左右两栏各最多列多少条",
                             limit_seg,
                             theme,
                         )
@@ -7701,7 +8352,7 @@ impl RootView {
                 vec![
                     widgets::setting_row(
                         "唤出组合键",
-                        "全局生效，窗口隐藏时也能唤出搜索浮层",
+                        "全局生效：在任何程序里按一下，MWDC 跳到最前并把光标放进顶部搜索框",
                         div()
                             .flex()
                             .items_center()
@@ -7926,12 +8577,17 @@ impl RootView {
                     (
                         None,
                         "按名字搜",
-                        "顶部中间的搜索框打几个字回车就行；按 Ctrl+F 可以直接跳进搜索框。",
+                        "顶部中间的搜索框打几个字回车：左边一栏列文件名命中的，右边一栏列正文命中的。",
                     ),
                     (
                         None,
                         "在别的软件里也能搜",
-                        "任何地方按 Ctrl+F1 都会弹出搜索框，不用先切回 MWDC。搜过的词会留在左边一栏，点一条就能重搜。",
+                        "任何地方按 Ctrl+F1，MWDC 窗口会自己跳到最前面，光标已经在搜索框里，直接打词就行。",
+                    ),
+                    (
+                        None,
+                        "只看文件名 / 只看正文",
+                        "搜索框右边两个按钮：「文件搜索」只看文件名、「全文搜索」只看正文；点哪个就先看哪一栏。",
                     ),
                     (
                         None,
@@ -7944,12 +8600,7 @@ impl RootView {
                         "右上角三个小按钮切换瀑布流 / 网格 / 列表，选哪个下次打开还是哪个。",
                     ),
                 ],
-                shots: vec![(
-                    "quick",
-                    630.0,
-                    114.0,
-                    "Ctrl+F1 一按就弹出来，打完字回车直接跳到那个文件。下面的圆圈显示扫描和预热（建正文索引）的进度：红色是没跑完，绿色是跑完了。",
-                )],
+                shots: vec![],
             },
             Chapter {
                 no: "四",
@@ -9764,429 +10415,6 @@ impl RootView {
         )
     }
 
-    fn render_quick(&self, cx: &mut Context<Self>) -> Option<AnyElement> {        if !self.quick_open {
-            return None;
-        }
-        let theme = self.theme;
-        let rows = self.quick_results.len() + self.quick_hits.len();
-
-        // 命中关键字的紫色高亮：浅色底用淡紫、暗色底提亮，保证两种主题都可读
-        let hl_bg = if theme.dark {
-            gpui::rgba(0x8b5cf64d)
-        } else {
-            gpui::rgba(0x7c3aed26)
-        };
-        let hl_text = theme.purple;
-
-        let mut panel = div()
-            .id("quick-panel")
-            .flex()
-            .flex_col()
-            // 600 宽（随界面字号缩放）：弹框只占中间一条，不遮挡后面内容
-            .w(px(font::s(600.0)))
-            .max_w(px(font::s(600.0)))
-            .max_h(px(font::s(500.0)))
-            .rounded(px(radius::XL))
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.line_strong)
-            .shadow_xl()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        this.quick_open = false;
-                        cx.notify();
-                    }
-                    "down" => {
-                        // ↑↓ 只在当前页签的列表里移动
-                        let total = if this.quick_tab == 0 {
-                            this.quick_results.len()
-                        } else {
-                            this.quick_hits.len()
-                        };
-                        if total > 0 {
-                            this.quick_selected = (this.quick_selected + 1).min(total - 1);
-                            cx.notify();
-                        }
-                    }
-                    "up" => {
-                        this.quick_selected = this.quick_selected.saturating_sub(1);
-                        cx.notify();
-                    }
-                    // Tab 在「名称命中 / 正文命中」之间切
-                    "tab" => {
-                        this.quick_tab = 1 - this.quick_tab;
-                        this.quick_selected = 0;
-                        cx.notify();
-                    }
-                    "enter" => this.open_quick_selected(window, cx),
-                    _ => {}
-                }
-            }));
-
-        panel = panel.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .h(px(font::s(52.0)))
-                .px(px(14.0))
-                .border_b_1()
-                .border_color(theme.line)
-                .child(icons::icon(icons::g::SEARCH, 16.0, theme.text_4))
-                .child(div().flex_1().child(self.quick_input.clone()))
-                .child(
-                    div()
-                        .text_size(font::tsize(font::CAPTION))
-                        .text_color(theme.text_4)
-                        .child("↑↓ 选择 · Enter 打开 · Esc 关闭 · 点结果不收起"),
-                ),
-        );
-
-        // 页签条：名称命中 / 正文命中，各自带命中数量的胶囊标记，点一下就切
-        if !self.quick_keyword.trim().is_empty() && rows > 0 {
-            let mut tabs = div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(theme.line);
-            for (idx, label, count) in [
-                (0usize, "名称命中", self.quick_results.len()),
-                (1usize, "正文命中", self.quick_hits.len()),
-            ] {
-                let active = self.quick_tab == idx;
-                let theme2 = theme;
-                tabs = tabs.child(
-                    div()
-                        .id(SharedString::from(format!("quick-tab-{idx}")))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .h(px(font::s(28.0)))
-                        .px(px(10.0))
-                        .rounded(px(radius::MD))
-                        .bg(if active {
-                            theme2.brand_weak
-                        } else {
-                            theme2.surface
-                        })
-                        .when(active, |s| s.border_1().border_color(theme2.brand_line))
-                        .text_size(font::tsize(font::SMALL))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active { theme2.brand } else { theme2.text_3 })
-                        .cursor_pointer()
-                        .hover(move |s| {
-                            if active {
-                                s
-                            } else {
-                                s.bg(theme2.surface_hover)
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.quick_tab != idx {
-                                this.quick_tab = idx;
-                                this.quick_selected = 0;
-                                cx.notify();
-                            }
-                        }))
-                        .child(label)
-                        // 数量胶囊：即便 0 也显示，避免用户以为没搜到
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .min_w(px(20.0))
-                                .h(px(font::s(18.0)))
-                                .px(px(5.0))
-                                .rounded(px(radius::SM))
-                                .bg(if active {
-                                    theme2.surface
-                                } else {
-                                    theme2.surface_4
-                                })
-                                .text_size(font::tsize(font::CAPTION))
-                                .text_color(if active { theme2.brand } else { theme2.text_4 })
-                                .child(format!("{count}")),
-                        ),
-                );
-            }
-            panel = panel.child(tabs);
-        }
-
-        if self.quick_keyword.trim().is_empty() {
-            panel = panel.child(
-                div()
-                    .px(px(14.0))
-                    .py(px(16.0))
-                    .text_size(font::tsize(font::SMALL))
-                    .text_color(theme.text_4)
-                    .child("输入文件名开始搜索；名字里没有时也会查正文索引"),
-            );
-        } else if rows == 0 {
-            panel = panel.child(
-                div()
-                    .px(px(14.0))
-                    .py(px(16.0))
-                    .text_size(font::tsize(font::SMALL))
-                    .text_color(theme.text_4)
-                    .child("没有匹配的文件"),
-            );
-        } else {
-            // 单栏列表：靠顶部页签切换「名称命中 / 正文命中」，两套结果共用这一块区域
-            let mut left = div()
-                .id("quick-left")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .max_h(px(font::s(408.0)))
-                .overflow_y_scroll();
-
-            let mut index = 0usize;
-            for item in &self.quick_results {
-                let active = index == self.quick_selected;
-                let row_item = item.clone();
-                let theme2 = theme;
-                left = left.child(
-                    div()
-                        .id(SharedString::from(format!("quick-{index}")))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(10.0))
-                        .h(px(font::s(38.0)))
-                        .pl(px(11.0))
-                        .pr(px(14.0))
-                        .border_l_2()
-                        .border_color(if active {
-                            theme2.brand
-                        } else {
-                            theme2.surface
-                        })
-                        .bg(if active { theme2.tint_brand } else { theme2.surface })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme2.surface_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            // 点结果不再关掉浮层：搜索框留着，可以继续点下一个、继续改词
-                            this.select_card(&row_item, window, cx);
-                        }))
-                        .child(if item.is_directory {
-                            widgets::folder_icon(18.0).into_any_element()
-                        } else {
-                            type_icon(&item.extension, 18.0).into_any_element()
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(font::tsize(font::BODY))
-                                .text_color(theme2.text_1)
-                                .child(item.file_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(150.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis_start()
-                                .text_size(font::tsize(font::CAPTION))
-                                .text_color(theme2.text_4)
-                                .child(item.parent_path.clone()),
-                        ),
-                );
-                index += 1;
-            }
-            if self.quick_results.is_empty() {
-                left = left.child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .text_size(font::tsize(font::SMALL))
-                        .text_color(theme.text_4)
-                        .child("没有名称命中的文件"),
-                );
-            }
-
-            // 右栏：正文命中，每条是「文件类型图标 + 文件名」+「命中片段」，片段里的关键字紫色高亮
-            let mut right = div()
-                .id("quick-right")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .max_h(px(font::s(408.0)))
-                .overflow_y_scroll();
-
-            for (offset, (file, snippet)) in self.quick_hits.iter().enumerate() {
-                let active = self.quick_results.len() + offset == self.quick_selected;
-                let row_item = file.clone();
-                let theme2 = theme;
-                let keyword = self.quick_keyword.trim().to_string();
-                let (before, hit, after) = split_snippet(snippet, &keyword);
-                right = right.child(
-                    div()
-                        .id(SharedString::from(format!("quick-hit-{offset}")))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_start()
-                        .gap(px(10.0))
-                        .py(px(8.0))
-                        .pl(px(11.0))
-                        .pr(px(14.0))
-                        .border_l_2()
-                        .border_color(if active {
-                            theme2.brand
-                        } else {
-                            theme2.surface
-                        })
-                        .bg(if active { theme2.tint_brand } else { theme2.surface })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(theme2.surface_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            // 正文命中的每一条同理：点开只做选中/打开，浮层不关
-                            this.select_card(&row_item, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(type_icon(&file.extension, 18.0)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .text_size(font::tsize(font::SMALL))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme2.text_1)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(file.file_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(font::tsize(font::CAPTION))
-                                        .text_color(theme2.text_3)
-                                        .child(before)
-                                        .child(
-                                            div()
-                                                .px(px(2.0))
-                                                .rounded(px(radius::SM))
-                                                .bg(hl_bg)
-                                                .text_color(hl_text)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(hit),
-                                        )
-                                        .child(after),
-                                ),
-                        )
-                        .child({
-                            // 「上下文」：命中段前后各 3 段，放在行尾单独一块，
-                            // 点它不选中文件、不关浮层，只弹上下文
-                            let btn_item = file.clone();
-                            let btn_kw = keyword.clone();
-                            let t3 = theme2;
-                            div()
-                                .id(SharedString::from(format!("quick-ctx-{offset}")))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .h(px(font::s(20.0)))
-                                .px(px(7.0))
-                                .rounded(px(radius::SM))
-                                .border_1()
-                                .border_color(t3.line)
-                                .bg(t3.surface)
-                                .text_size(font::tsize(font::CAPTION))
-                                .text_color(t3.text_3)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(t3.surface_hover).text_color(t3.brand))
-                                // 按下就掐掉冒泡，别让外层把这下当成"选中这条命中"
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_hit_context(&btn_item, &btn_kw, cx);
-                                }))
-                                .child("上下文")
-                        }),
-                );
-            }
-            if self.quick_hits.is_empty() {
-                right = right.child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .text_size(font::tsize(font::SMALL))
-                        .text_color(theme.text_4)
-                        .child("正文里没有命中"),
-                );
-            }
-
-            // 只挂当前页签那一栏：600 宽下单栏最好读，另一个页签点一下就到
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .max_h(px(font::s(408.0)))
-                    .child(if self.quick_tab == 0 { left } else { right }),
-            );
-        }
-
-        Some(
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt(px(104.0))
-                .bg(theme.mask)
-                // occlude：屏蔽遮罩后面所有 hitbox。否则滚轮命中测试会同时命中弹框列表和
-                // 后面的文件列表，两个容器一起滚（gpui 的 should_handle_scroll 看整条命中栈）
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.quick_open = false;
-                        cx.notify();
-                    }),
-                )
-                .child(panel)
-                .into_any_element(),
-        )
-    }
-
     /// 正文命中 → 打开"命中上下文"弹框：命中段前后各 3 段。
     /// 段落来自库里的正文（按段落落库），不重新读盘，所以是即时的。
     fn open_hit_context(&mut self, file: &FileItem, keyword: &str, cx: &mut Context<Self>) {
@@ -10201,7 +10429,6 @@ impl RootView {
                     cx.notify();
                     return;
                 }
-                self.quick_open = false;
                 self.dialog = Some(Dialog::Context {
                     file: file.clone(),
                     keyword,
@@ -10216,28 +10443,6 @@ impl RootView {
         }
     }
 
-    fn open_quick_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self.quick_selected;
-        let target = if self.quick_tab == 0 {
-            self.quick_results.get(index).cloned()
-        } else {
-            self.quick_hits.get(index).map(|(item, _)| item.clone())
-        };
-        if let Some(item) = target {
-            // Enter 与点击同口径：打开/定位，浮层保留，便于连续挑文件
-            if item.is_directory {
-                self.navigate(Entry::Folder(item.current_path.clone()), cx);
-            } else {
-                let _ = services::open_file(item.current_path.clone());
-                self.selected_id = Some(item.id);
-                // 同上：查不到详情就保持抽屉收起
-                self.detail = services::get_file_detail(item.id, &self.state).ok().flatten();
-                self.detail_visible = self.detail.is_some();
-                cx.notify();
-            }
-        }
-        let _ = window;
-    }
 }
 
 impl Render for RootView {
@@ -10279,9 +10484,6 @@ impl Render for RootView {
                     }),
             );
 
-        if let Some(quick) = self.render_quick(cx) {
-            root = root.child(quick);
-        }
         if let Some(dialog) = self.render_dialog(cx) {
             root = root.child(dialog);
         }
@@ -10324,7 +10526,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         // 有对话框时，键盘交给对话框（Esc 关闭 / Enter 确认）自己处理
-        if self.dialog.is_some() || self.quick_open || self.menu.is_some() {
+        if self.dialog.is_some() || self.menu.is_some() {
             // 面板自己不是可聚焦元素，它上面的 on_key_down 收不到按键，
             // 所以确认类对话框的 Esc / Enter 在这里补齐（带输入框的对话框不接管，避免和输入框抢 Enter）
             if matches!(
