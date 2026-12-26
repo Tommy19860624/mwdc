@@ -28,9 +28,29 @@ use std::time::{Duration, Instant};
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
 
+    // 诊断入口：mwdc.exe --probe-ocr <文件路径>
+    // 直接跑一遍 PDF/图片抽取，把结果前 400 字打出来，便于核对 OCR 是否可用
+    if argv.len() >= 3 && argv[1] == "--probe-ocr" {
+        let path = argv[2].clone();
+        println!("ocr_available={}", data::pdf_ocr::ocr_available());
+        let ext = std::path::Path::new(&path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let text = data::fulltext::extract(&path, &ext);
+        match text {
+            Some(t) => {
+                let chars = t.chars().count();
+                let head: String = t.chars().take(400).collect();
+                println!("ext={ext} chars={chars}\n---\n{head}");
+            }
+            None => println!("ext={ext} 抽取不到正文（OCR 语言包缺失或文件损坏）"),
+        }
+        return;
+    }
+
     // 诊断入口：mwdc.exe --probe-versions <id>
-    if argv.len() >= 3 && argv[1] == "--probe-versions" {
-        let id: i64 = argv[2].parse().unwrap_or(0);
+    if argv.len() >= 3 && argv[1] == "--probe-versions" {        let id: i64 = argv[2].parse().unwrap_or(0);
         let Ok(paths) = config::init() else { return };
         let rows = db::version_candidate_rows(&paths.db, 200000).expect("candidate rows");
         println!("rows={}", rows.len());

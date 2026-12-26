@@ -4,6 +4,7 @@ pub mod file_icons;
 pub mod fileops;
 pub mod fulltext;
 pub mod models;
+pub mod pdf_ocr;
 pub mod scanner;
 pub mod software;
 pub mod thumbnail;

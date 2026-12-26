@@ -117,19 +117,57 @@ fn ensure_defaults(config: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// 读配置带进程内缓存：界面渲染里会反复取 knownFolders / 视图设置，
+/// 以前每次都是"读磁盘 + 解析 JSON"，一帧能读到好几次。这里按文件 mtime + 长度校验，
+/// 文件没变就直接用上次解析好的结果；save_app_config 写完主动失效，避免同长度改写漏更新。
+struct CfgCacheEntry {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    value: serde_json::Value,
+}
+
+thread_local! {
+    static CFG_CACHE: std::cell::RefCell<Option<(String, CfgCacheEntry)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn load_app_config(paths: &Paths) -> serde_json::Value {
     let file = paths.config.join("app.json");
-    match fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})),
-        Err(_) => serde_json::json!({}),
-    }
+    let key = file.to_string_lossy().to_string();
+    let meta = fs::metadata(&file).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    CFG_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((cached_key, entry)) = slot.as_ref() {
+            if cached_key == &key && entry.mtime == mtime && entry.len == len {
+                return entry.value.clone();
+            }
+        }
+        let value = match fs::read_to_string(&file) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})),
+            Err(_) => serde_json::json!({}),
+        };
+        *slot = Some((
+            key,
+            CfgCacheEntry {
+                mtime,
+                len,
+                value: value.clone(),
+            },
+        ));
+        value
+    })
 }
 
 /// 保存配置。JSON 写坏不能让软件起不来，写失败直接回报错误。
 pub fn save_app_config(paths: &Paths, value: &serde_json::Value) -> Result<(), String> {
     let file = paths.config.join("app.json");
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(&file, text).map_err(|e| e.to_string())
+    fs::write(&file, text).map_err(|e| e.to_string())?;
+    // 主动失效：同一秒内改写、长度又恰好相同的情况下，mtime+len 校验可能看不出变化
+    CFG_CACHE.with(|cache| *cache.borrow_mut() = None);
+    Ok(())
 }
 
 /// 允许通过 patch_config 修改的配置键（设计文档 14.1）：未知键一律忽略。

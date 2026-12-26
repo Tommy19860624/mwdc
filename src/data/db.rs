@@ -10,6 +10,37 @@ pub fn connect(path: &str) -> Result<Connection, String> {
     Ok(conn)
 }
 
+thread_local! {
+    /// 每个线程按库路径缓存一条连接：列表刷新、计数、树展开这些热路径以前是
+    /// "每次调用都 open 一次 SQLite + 跑 4 条 PRAGMA"，一屏刷新能开几十次连接。
+    /// WAL 允许多连接并存，这里只给**只读热路径**用，写操作仍然走 connect() 独立连接。
+    /// 用 Rc 持有：取用时先 clone 出来、立刻释放借用，闭包里再调用别的 with_conn 也不会重入 panic。
+    static CONN_CACHE: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Connection>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 复用本线程的连接执行一段只读查询。
+pub fn with_conn<T>(
+    path: &str,
+    f: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let conn = CONN_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(path) {
+            return Ok::<std::rc::Rc<Connection>, String>(existing.clone());
+        }
+        let fresh = std::rc::Rc::new(connect(path)?);
+        map.insert(path.to_string(), fresh.clone());
+        Ok(fresh)
+    })?;
+    f(&conn)
+}
+
+/// 写完库之后让本线程缓存失效，避免读到旧快照（写路径分散在各处，统一在关键写入后调用）。
+pub fn drop_thread_conn() {
+    CONN_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
 fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
     let mut cols = Vec::new();
     let sql = format!("PRAGMA table_info({})", table);
@@ -347,6 +378,9 @@ fn init_fulltext(conn: &rusqlite::Connection) -> Result<(), String> {
     // 设计文档 6.12.2：记住抽取时的修改时间与大小，文件被改写后要重抽，否则搜到的是旧正文
     add_column(conn, "File_Text_State", "UpdateTime", "TEXT");
     add_column(conn, "File_Text_State", "FileSize", "INTEGER NOT NULL DEFAULT -1");
+    // 4.0.5：抽取规则升级（按段落落库，供"命中上下文"使用）。旧记录 TextVersion=0，
+    // 会排进重抽队列，只重抽正文、不动索引本身。
+    add_column(conn, "File_Text_State", "TextVersion", "INTEGER NOT NULL DEFAULT 0");
     // 老版本写的记录没有时间戳（FileSize 恒为 -1）。回填成当前索引里的值，
     // 免得升级后把几百个没改动过的文件全部重抽一遍。
     conn.execute(
@@ -701,7 +735,8 @@ pub fn list_files(
     order: Option<&str>,
     include_dirs: Option<bool>,
 ) -> Result<Page<FileItem>, String> {
-    let conn = connect(path)?;
+    // 列表是最热的读路径：复用本线程连接，不每次 open SQLite
+    with_conn(path, |conn| {
     let mut where_sql = String::from(" WHERE IsDeleted=0");
     // Some(false)：首页这类入口只要文件；None 与 Some(true) 保持原样（设计文档 4.1 / 4.3.1）
     if include_dirs == Some(false) {
@@ -768,6 +803,7 @@ pub fn list_files(
         items.push(row.map_err(|e| e.to_string())?);
     }
     Ok(Page { items, total, page, size })
+    })
 }
 
 /// 按路径批量取条目（最近访问用）：只返回仍存在、未被删除的记录。
@@ -2150,11 +2186,13 @@ pub fn pending_fulltext_files(
            AND f.Extension IN ({})
            AND (s.FileId IS NULL
                 OR COALESCE(s.UpdateTime, '') <> COALESCE(f.UpdateTime, '')
-                OR s.FileSize <> f.FileSize)
+                OR s.FileSize <> f.FileSize
+                OR COALESCE(s.TextVersion, 0) < {})
          ORDER BY CASE WHEN ?2 <> '' AND f.CurrentPath LIKE ?3 THEN 0 ELSE 1 END,
                   f.FileSize ASC, COALESCE(f.UpdateTime, '') DESC
          LIMIT ?4",
-        placeholders
+        placeholders,
+        TEXT_VERSION
     );
     let like_scope = format!("{}\\%", scope);
     let mut args: Vec<Value> = vec![
@@ -2180,12 +2218,16 @@ pub fn pending_fulltext_files(
         .map_err(|e| e.to_string())
 }
 
+/// 正文抽取规则的版本号。规则本身变了（比如 4.0.5 改成按段落落库）就 +1，
+/// 老记录会自动排进重抽队列，只重抽正文，不动索引。
+pub const TEXT_VERSION: i64 = 2;
+
 /// 写状态时带上“这一版正文对应的修改时间与大小”，供下一轮判断是否需要重抽
 fn stamp_state(conn: &rusqlite::Connection, id: i64, chars: i64) -> Result<(), String> {
     conn.execute(
-        "INSERT OR REPLACE INTO File_Text_State (FileId, Chars, UpdateTime, FileSize)
-         SELECT ?1, ?2, COALESCE(UpdateTime, ''), FileSize FROM File_Index WHERE Id = ?1",
-        params![id, chars],
+        "INSERT OR REPLACE INTO File_Text_State (FileId, Chars, UpdateTime, FileSize, TextVersion)
+         SELECT ?1, ?2, COALESCE(UpdateTime, ''), FileSize, ?3 FROM File_Index WHERE Id = ?1",
+        params![id, chars, TEXT_VERSION],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -2212,6 +2254,73 @@ pub fn mark_fulltext_skipped(path: &str, id: i64) -> Result<(), String> {
     stamp_state(&conn, id, 0)
 }
 
+/// 命中上下文里的一段正文
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ContextPara {
+    pub text: String,
+    pub hit: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FulltextContext {
+    pub paras: Vec<ContextPara>,
+    /// 第一段命中段在全文里的序号（用于显示“第 N 段 / 共 M 段”）
+    pub hit_index: Option<usize>,
+    pub total: usize,
+    pub truncated_start: bool,
+    pub truncated_end: bool,
+}
+
+/// 按段落取某文件正文里“命中段 ± radius 段”。正文按段落（\n）落库，
+/// 所以这里只要切段、找命中、开窗口，不用回磁盘重扫。
+pub fn fulltext_context(
+    path: &str,
+    id: i64,
+    keyword: &str,
+    radius: usize,
+) -> Result<FulltextContext, String> {
+    let conn = connect(path)?;
+    let content: Option<String> = conn
+        .query_row(
+            "SELECT Content FROM FT_Text WHERE FileId = ?1 LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let content = content.unwrap_or_default();
+    let paras: Vec<&str> = content
+        .split('\n')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let total = paras.len();
+    let needle = keyword.trim().to_lowercase();
+    let hit_index = if needle.is_empty() {
+        Some(0)
+    } else {
+        paras
+            .iter()
+            .position(|p| p.to_lowercase().contains(&needle))
+    };
+    let center = hit_index.unwrap_or(0);
+    let start = center.saturating_sub(radius);
+    let end = (center + radius + 1).min(total);
+    let out = (start..end)
+        .map(|i| ContextPara {
+            text: paras[i].to_string(),
+            hit: hit_index.map(|h| h == i).unwrap_or(false),
+        })
+        .collect();
+    Ok(FulltextContext {
+        paras: out,
+        hit_index,
+        total,
+        truncated_start: center > radius,
+        truncated_end: center + radius + 1 < total,
+    })
+}
+
 pub fn fulltext_status(
     path: &str,
     exts: &[String],
@@ -2234,11 +2343,13 @@ pub fn fulltext_status(
         "SELECT COUNT(*), SUM(CASE WHEN EXISTS (
                               SELECT 1 FROM File_Text_State s WHERE s.FileId = f.Id
                                 AND COALESCE(s.UpdateTime, '') = COALESCE(f.UpdateTime, '')
-                                AND s.FileSize = f.FileSize)
+                                AND s.FileSize = f.FileSize
+                                AND COALESCE(s.TextVersion, 0) >= {})
                             THEN 1 ELSE 0 END)
          FROM File_Index f
          WHERE f.IsDeleted = 0 AND f.IsDirectory = 0 AND f.FileSize > 0
            AND f.Extension IN ({})",
+        TEXT_VERSION,
         placeholders
     );
     let mut args: Vec<Value> = exts.iter().map(|e| Value::Text(e.clone())).collect();

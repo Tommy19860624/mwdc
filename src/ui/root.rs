@@ -168,6 +168,9 @@ pub struct RootView {
     content_w: std::rc::Rc<std::cell::Cell<f32>>,
     /// 状态环数据节流刷新用
     status_at: Instant,
+    /// 启动动画：启动瞬间起算，前 ~1.7 秒在整窗上盖一层品牌页（「文档管理就是效率」），
+    /// None 表示已经结束、不再参与渲染
+    splash_start: Option<Instant>,
 
     /// 快速搜索浮层（Ctrl+F1）：独立输入框与结果，不打断主列表的查询条件
     pub quick_open: bool,
@@ -316,6 +319,12 @@ enum Dialog {
         path_input: Entity<TextInput>,
         error: Option<String>,
     },
+    /// 正文命中的上下文：命中段前后各 3 段（4.0.5）
+    Context {
+        file: FileItem,
+        keyword: String,
+        ctx: crate::data::db::FulltextContext,
+    },
 }
 
 impl Dialog {
@@ -331,6 +340,7 @@ impl Dialog {
             Dialog::AddToCategory { .. } => "加入分类",
             Dialog::RemoveFromCategory { .. } => "从分类中移除",
             Dialog::AddSoftware { .. } => "添加软件来源",
+            Dialog::Context { .. } => "命中上下文",
         }
     }
 
@@ -513,6 +523,7 @@ impl RootView {
             scroll_sidebar: gpui::ScrollHandle::new(),
             content_w: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             status_at: Instant::now(),
+            splash_start: Some(Instant::now()),
             focus_handle,
             quick_open: false,
             quick_input,
@@ -558,8 +569,43 @@ impl RootView {
             |this, _input, _event: &InputSubmitted, cx| this.add_custom_exts(cx),
         ));
         view.start_ticker(window, cx);
+        view.start_splash(window, cx);
         view.apply_start_overrides(cx);
         view
+    }
+
+    /// 启动动画：整窗盖一层品牌页，播完自动收起（see `render_splash`）。
+    /// 60fps 只在这 1.7 秒内跑，之后彻底退出循环，不占常驻开销。
+    fn start_splash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var("MWDC_NO_SPLASH").is_ok() {
+            self.splash_start = None;
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let total = splash_total();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let finished = this
+                    .update_in(cx, |this, _window, cx| {
+                        let done = this
+                            .splash_start
+                            .map(|t| t.elapsed() >= total)
+                            .unwrap_or(true);
+                        if done {
+                            this.splash_start = None;
+                        }
+                        cx.notify();
+                        done
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 调试/演示用：MWDC_START=recent|dirs|software|category|organize|settings，
@@ -2206,6 +2252,10 @@ impl RootView {
             }
             Dialog::AddSoftware { .. } => {
                 // 不会走到这里：函数开头已经对 AddSoftware 提前处理（见上方注释）
+            }
+            Dialog::Context { .. } => {
+                // 上下文弹框没有"确定"，Enter 等同于关闭
+                self.dialog = None;
             }
         }
         let _ = window;
@@ -6917,7 +6967,8 @@ impl RootView {
                 .into_any_element()
         } else if section == "system" {
             let minimize = self.cfg_bool("minimizeToTray", true);
-            let fulltext = self.cfg_bool("fulltextEnabled", false);
+            let fulltext = self.cfg_bool("fulltextEnabled", true);
+            let ocr_images = self.cfg_bool("ocrImages", false);
             let theme_seg = segmented(
                 vec![("light", "浅色"), ("dark", "暗色"), ("system", "跟随系统")],
                 &mode,
@@ -6960,8 +7011,19 @@ impl RootView {
                             "全文检索",
                             "对文本类文件建正文索引，快速搜索里可搜内容",
                             widgets::switch(fulltext, theme, cx.listener(|this, _, _, cx| {
-                                let now = this.cfg_bool("fulltextEnabled", false);
+                                let now = this.cfg_bool("fulltextEnabled", true);
                                 this.set_cfg("fulltextEnabled", serde_json::json!(!now), cx);
+                            }))
+                            .into_any_element(),
+                            theme,
+                        )
+                        .into_any_element(),
+                        widgets::setting_row(
+                            "图片文字识别（OCR）",
+                            "识别截图、扫描件里的文字并建索引；要跑 OCR，比较吃 CPU，默认关闭",
+                            widgets::switch(ocr_images, theme, cx.listener(|this, _, _, cx| {
+                                let now = this.cfg_bool("ocrImages", false);
+                                this.set_cfg("ocrImages", serde_json::json!(!now), cx);
                             }))
                             .into_any_element(),
                             theme,
@@ -7697,12 +7759,18 @@ impl RootView {
         let title = dialog.title().to_string();
         let danger = dialog.is_danger();
         let accent = if danger { theme.danger } else { theme.brand };
+        // 上下文弹框要摆整段正文，比其它确认框宽一档
+        let panel_w = if matches!(dialog, Dialog::Context { .. }) {
+            px(font::s(680.0))
+        } else {
+            px(420.0)
+        };
 
         let mut panel = div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .w(px(420.0))
+            .w(panel_w)
             .p(px(18.0))
             .rounded(px(radius::XL))
             .bg(theme.surface)
@@ -8104,6 +8172,134 @@ impl RootView {
                         .child("取消"),
                 );
             }
+            Dialog::Context { file, keyword, ctx } => {
+                // 顶部：哪个文件、命中第几段
+                let seg_info = match ctx.hit_index {
+                    Some(i) => format!("命中第 {} 段 / 共 {} 段", i + 1, ctx.total),
+                    None => format!("共 {} 段（这段正文里没找到词本身，显示开头）", ctx.total),
+                };
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(type_icon(&file.extension, 16.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(font::tsize(font::BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_1)
+                                        .child(file.file_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(font::tsize(font::CAPTION))
+                                        .text_color(theme.text_4)
+                                        .child(seg_info),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(theme.text_4)
+                                .child(format!(
+                                    "关键字「{}」 · 显示命中段前后各 3 段",
+                                    keyword
+                                )),
+                        ),
+                );
+                // 段落列表：命中段高亮 + 左侧品牌色竖条，其余为普通正文
+                let mut body = div()
+                    .id("context-body")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .max_h(px(font::s(392.0)))
+                    .overflow_y_scroll();
+                for para in &ctx.paras {
+                    let hit = para.hit;
+                    body = body.child(
+                        div()
+                            .flex()
+                            .p(px(9.0))
+                            .rounded(px(radius::SM))
+                            .border_l_2()
+                            .border_color(if hit { theme.brand } else { theme.line })
+                            .bg(if hit { theme.tint_brand } else { theme.surface_3 })
+                            .text_size(font::tsize(font::SMALL))
+                            .line_height(px(font::s(19.0)))
+                            .text_color(if hit { theme.text_1 } else { theme.text_2 })
+                            .child(para.text.clone()),
+                    );
+                }
+                panel = panel.child(body);
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(theme.text_4)
+                                .child(if ctx.truncated_start || ctx.truncated_end {
+                                    "只读预览：命中段前后各 3 段，完整内容请打开文件"
+                                } else {
+                                    "只读预览：这份文件的正文全部在这里了"
+                                }),
+                        )
+                        .child(widgets::tool_button(
+                            "打开所在位置",
+                            theme,
+                            false,
+                            {
+                                let p = file.current_path.clone();
+                                cx.listener(move |_, _, _, cx| {
+                                    crate::ui::reveal_path(&p);
+                                    cx.stop_propagation();
+                                })
+                            },
+                        ))
+                        .child(widgets::tool_button("关闭", theme, false, cx.listener(
+                            |this, _, _, cx| this.close_dialog(cx),
+                        )))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(font::s(28.0)))
+                                .px(px(16.0))
+                                .rounded(px(radius::SM))
+                                .bg(accent)
+                                .text_color(theme.on_brand)
+                                .text_size(font::tsize(font::SMALL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(move |s| s.opacity(0.9))
+                                .on_click({
+                                    let p = file.current_path.clone();
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = services::open_file(p.clone());
+                                        this.close_dialog(cx);
+                                    })
+                                })
+                                .child("打开文件"),
+                        ),
+                );
+            }
             _ => {}
         }
 
@@ -8143,6 +8339,7 @@ impl RootView {
             Dialog::AddToCategory { .. }
                 | Dialog::RemoveFromCategory { .. }
                 | Dialog::AddSoftware { .. }
+                | Dialog::Context { .. }
         ) {
             let confirm_label = if danger {
                 "删除"
@@ -8728,8 +8925,99 @@ impl RootView {
         cx.notify();
     }
 
-    fn render_quick(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.quick_open {
+    /// 启动动画：品牌页 + 标语「文档管理就是效率」+ 细进度条。
+    /// 前 SPLASH_HOLD 完整显示，之后 SPLASH_TOTAL 内淡出；不会截任何鼠标事件到后台
+    /// （occlude 只挡"穿到下层"，播完即整块移除）。
+    fn render_splash(&self) -> Option<AnyElement> {
+        let start = self.splash_start?;
+        let elapsed = start.elapsed();
+        let total = splash_total();
+        let hold = splash_hold(total);
+        if elapsed >= total {
+            return None;
+        }
+        let theme = self.theme;
+        let ratio = (elapsed.as_secs_f32() / total.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
+        let fade = if elapsed <= hold {
+            1.0
+        } else {
+            let span = (total - hold).as_secs_f32().max(0.001);
+            (1.0 - (elapsed - hold).as_secs_f32() / span).clamp(0.0, 1.0)
+        };
+        let bar_w = 248.0 * ratio;
+        Some(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.surface_2)
+                .opacity(fade)
+                .occlude()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(84.0))
+                                .h(px(84.0))
+                                .rounded(px(radius::LG))
+                                .bg(theme.brand)
+                                .child(icons::icon(icons::g::DOC, 42.0, theme.on_brand)),
+                        )
+                        .child(
+                            div()
+                                .mt(px(18.0))
+                                .text_size(px(30.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_1)
+                                .child("MWDC"),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.0))
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(theme.text_4)
+                                .child("My Work Disk Control"),
+                        )
+                        .child(
+                            div()
+                                .mt(px(14.0))
+                                .text_size(font::tsize(font::BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_2)
+                                .child(SPLASH_SLOGAN),
+                        )
+                        .child(
+                            div()
+                                .mt(px(16.0))
+                                .w(px(248.0))
+                                .h(px(3.0))
+                                .rounded(px(2.0))
+                                .bg(theme.line_soft)
+                                .child(
+                                    div()
+                                        .h(px(3.0))
+                                        .w(px(bar_w))
+                                        .rounded(px(2.0))
+                                        .bg(theme.brand),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_quick(&self, cx: &mut Context<Self>) -> Option<AnyElement> {        if !self.quick_open {
             return None;
         }
         let theme = self.theme;
@@ -9069,7 +9357,38 @@ impl RootView {
                                         )
                                         .child(after),
                                 ),
-                        ),
+                        )
+                        .child({
+                            // 「上下文」：命中段前后各 3 段，放在行尾单独一块，
+                            // 点它不选中文件、不关浮层，只弹上下文
+                            let btn_item = file.clone();
+                            let btn_kw = keyword.clone();
+                            let t3 = theme2;
+                            div()
+                                .id(SharedString::from(format!("quick-ctx-{offset}")))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .h(px(font::s(20.0)))
+                                .px(px(7.0))
+                                .rounded(px(radius::SM))
+                                .border_1()
+                                .border_color(t3.line)
+                                .bg(t3.surface)
+                                .text_size(font::tsize(font::CAPTION))
+                                .text_color(t3.text_3)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t3.surface_hover).text_color(t3.brand))
+                                // 按下就掐掉冒泡，别让外层把这下当成"选中这条命中"
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_hit_context(&btn_item, &btn_kw, cx);
+                                }))
+                                .child("上下文")
+                        }),
                 );
             }
             if self.quick_hits.is_empty() {
@@ -9119,6 +9438,35 @@ impl RootView {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+
+    /// 正文命中 → 打开"命中上下文"弹框：命中段前后各 3 段。
+    /// 段落来自库里的正文（按段落落库），不重新读盘，所以是即时的。
+    fn open_hit_context(&mut self, file: &FileItem, keyword: &str, cx: &mut Context<Self>) {
+        let keyword = keyword.trim().to_string();
+        match services::fulltext_context(file.id, keyword.clone(), Some(3), &self.state) {
+            Ok(ctx) => {
+                if ctx.paras.is_empty() {
+                    self.toast = Some((
+                        "这份文件还没有抽到正文，预热队列跑完后再看".into(),
+                        Instant::now(),
+                    ));
+                    cx.notify();
+                    return;
+                }
+                self.quick_open = false;
+                self.dialog = Some(Dialog::Context {
+                    file: file.clone(),
+                    keyword,
+                    ctx,
+                });
+                cx.notify();
+            }
+            Err(e) => {
+                self.toast = Some((format!("取上下文失败：{e}"), Instant::now()));
+                cx.notify();
+            }
+        }
     }
 
     fn open_quick_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9192,6 +9540,10 @@ impl Render for RootView {
         }
         if let Some(toast) = self.render_toast() {
             root = root.child(toast);
+        }
+        // 启动动画盖在最上层：品牌页 + 标语，播完自动消失
+        if let Some(splash) = self.render_splash() {
+            root = root.child(splash);
         }
         // 键盘快捷键（F2 重命名 / Delete 删除 / Enter 打开 / F5 刷新 / Ctrl+C 复制路径）
         // 只有根视图自己持有焦点时才接管，避免在搜索框、对话框输入框里误触发
@@ -10081,6 +10433,25 @@ const SIDEBAR_W_MAX: f32 = SIDEBAR_W * 3.0;
 /// 目录树出厂宽度，同样下限是它本身、上限 3 倍
 const TREE_W: f32 = 232.0;
 const TREE_W_MAX: f32 = TREE_W * 3.0;
+
+/// 启动动画总时长：前 1.15 秒完整展示，最后 0.55 秒淡出。
+/// 调试用 MWDC_SPLASH_MS 可改写总时长（截图核对启动页时用），MWDC_NO_SPLASH 直接跳过。
+const SPLASH_TOTAL: std::time::Duration = std::time::Duration::from_millis(1700);
+const SPLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(1150);
+/// 启动页标语
+const SPLASH_SLOGAN: &str = "文档管理就是效率";
+
+fn splash_total() -> std::time::Duration {
+    std::env::var("MWDC_SPLASH_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(SPLASH_TOTAL)
+}
+
+fn splash_hold(total: std::time::Duration) -> std::time::Duration {
+    total.saturating_sub(std::time::Duration::from_millis(550))
+}
 
 /// 面板右边界上的宽度拖拽条：按住左右拖就改宽度。
 /// gpui 0.3 里这类小触点同样拿不稳自己的 hitbox，所以宽度改由 on_drag + on_drag_move

@@ -1,6 +1,6 @@
 [package]
 name = "mwdc"
-version = "4.0.4"
+version = "4.0.5"
 edition = "2021"
 description = "MWDC Windows local file index manager (GPUI)"
 authors = ["Yangming <ym_aspnet@outlook.com>"]
@@ -39,6 +39,18 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Controls",
+    # 4.0.5：PDF 正文抽取（Windows.Data.Pdf 渲染）+ 图片文字识别（Windows.Media.Ocr）
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Storage",
+    "Storage_Streams",
+    "Data_Pdf",
+    "Media_Ocr",
+    # 4.0.5：USN Journal（读卷变更日志，追平关机期间的增删改）
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
 ] }
 rfd = "0.15"
 raw-window-handle = "0.6"

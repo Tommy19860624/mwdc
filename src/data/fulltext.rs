@@ -1,8 +1,11 @@
 //! 全文检索的正文抽取（设计文档 6.12）
 //!
-//! 首期只处理纯文本与 Office Open XML 三类文档：它们都是“压缩包 + XML”，
-//! 解压读 XML 再抽文字即可，不需要重型解析库。
-//! PDF 留到二期（设计文档 6.12 已写明）。
+//! 三类来源：
+//! 1. 纯文本：直接按字节读，保留换行；
+//! 2. Office Open XML（docx/xlsx/pptx）：本质是"压缩包 + XML"，解压读 XML 抽文字；
+//! 3. PDF 与图片：走 Windows 自带的渲染 + OCR（见 `pdf_ocr`），电子版与扫描版同一套。
+//!
+//! 正文一律按段落落库（段落之间 `\n`），命中上下文才能按段开窗口。
 
 use std::io::Read;
 
@@ -15,20 +18,39 @@ pub const TEXT_EXTS: &[&str] = &[
     "txt", "md", "csv", "log", "json", "xml", "htm", "html", "yml", "yaml", "ini", "sql",
 ];
 pub const OFFICE_EXTS: &[&str] = &["docx", "xlsx", "pptx"];
+/// PDF 走 Windows.Data.Pdf 渲染 + OCR
+pub const PDF_EXTS: &[&str] = &["pdf"];
+/// 图片走 OCR（默认关闭，配置项 ocrImages 打开后才进队列）
+pub const IMAGE_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff",
+];
 
-/// 当前能抽取正文的扩展名（不带点、小写）
-pub fn supported_exts() -> Vec<String> {
-    TEXT_EXTS
+/// 当前能抽取正文的扩展名（不带点、小写）。`with_images` 决定要不要把图片算进来。
+pub fn supported_exts_with(with_images: bool) -> Vec<String> {
+    let mut list: Vec<String> = TEXT_EXTS
         .iter()
         .chain(OFFICE_EXTS.iter())
+        .chain(PDF_EXTS.iter())
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+    if with_images {
+        list.extend(IMAGE_EXTS.iter().map(|s| s.to_string()));
+    }
+    list
+}
+
+/// 默认口径：文本 + Office + PDF（不含图片）
+pub fn supported_exts() -> Vec<String> {
+    supported_exts_with(false)
 }
 
 #[allow(dead_code)]
 pub fn is_supported(ext: &str) -> bool {
     let ext = ext.to_ascii_lowercase();
-    TEXT_EXTS.contains(&ext.as_str()) || OFFICE_EXTS.contains(&ext.as_str())
+    TEXT_EXTS.contains(&ext.as_str())
+        || OFFICE_EXTS.contains(&ext.as_str())
+        || PDF_EXTS.contains(&ext.as_str())
+        || IMAGE_EXTS.contains(&ext.as_str())
 }
 
 /// 抽正文；返回 None 表示这个文件抽不出可用文本（调用方只需记状态，不必重试）
@@ -38,6 +60,10 @@ pub fn extract(path: &str, ext: &str) -> Option<String> {
         read_text(path)?
     } else if OFFICE_EXTS.contains(&ext.as_str()) {
         read_ooxml(path, &ext)?
+    } else if PDF_EXTS.contains(&ext.as_str()) {
+        read_pdf(path)?
+    } else if IMAGE_EXTS.contains(&ext.as_str()) {
+        read_image(path)?
     } else {
         return None;
     };
@@ -47,6 +73,26 @@ pub fn extract(path: &str, ext: &str) -> Option<String> {
     } else {
         Some(cleaned)
     }
+}
+
+#[cfg(windows)]
+fn read_pdf(path: &str) -> Option<String> {
+    crate::data::pdf_ocr::extract_pdf(path, MAX_CHARS)
+}
+
+#[cfg(not(windows))]
+fn read_pdf(_path: &str) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn read_image(path: &str) -> Option<String> {
+    crate::data::pdf_ocr::extract_image(path)
+}
+
+#[cfg(not(windows))]
+fn read_image(_path: &str) -> Option<String> {
+    None
 }
 
 fn read_text(path: &str) -> Option<String> {
@@ -106,15 +152,56 @@ fn read_ooxml(path: &str, ext: &str) -> Option<String> {
         if entry.read_to_string(&mut xml).is_err() {
             continue;
         }
+        // 一律按"段落"落库（段落之间用 \n）：命中上下文要按段落取前后几段，
+        // 以前全篇压成一行，只能给字符窗口
         match ext {
-            "docx" => out.push_str(&collect_tag_text(&xml, "w:t")),
-            "xlsx" => out.push_str(&collect_tag_text(&xml, "t")),
-            "pptx" => out.push_str(&collect_tag_text(&xml, "a:t")),
+            "docx" => out.push_str(&collect_docx_paragraphs(&xml)),
+            "xlsx" => out.push_str(&collect_rows(&xml)),
+            "pptx" => out.push_str(&collect_tag_text(&xml, "a:t").trim()),
             _ => {}
         }
-        out.push(' ');
+        out.push('\n');
     }
     Some(out)
+}
+
+/// docx：以 `</w:p>` 为段落边界。表格单元格同在一个 w:p 里，抽出来用空格相连，保持"一行表格"的观感。
+fn collect_docx_paragraphs(xml: &str) -> String {
+    let mut out = String::new();
+    for seg in xml.split("</w:p>") {
+        let text = collect_tag_text(seg, "w:t");
+        let text = text.trim();
+        if !text.is_empty() {
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// xlsx：共享字符串每个 `<si>` 一段；工作表按 `</row>` 一行一段。
+fn collect_rows(xml: &str) -> String {
+    let mut out = String::new();
+    for seg in xml.split("</si>") {
+        let text = collect_tag_text(seg, "t");
+        let text = text.trim();
+        if !text.is_empty() {
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    for seg in xml.split("</row>") {
+        let mut row = collect_tag_text(seg, "v");
+        if row.trim().is_empty() {
+            row = collect_tag_text(seg, "t");
+        }
+        let row = row.trim();
+        if !row.is_empty() {
+            out.push_str(row);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// 取 `<tag ...>文字</tag>` 里的文字，忽略属性。
@@ -166,27 +253,66 @@ fn decode_entities(input: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// 统一空白、去掉控制字符，并按字符数截断
+/// OCR 出来的中文常常是"封 装 须 知"这种字间带空格的形态，
+/// 搜索是按连续子串匹配的，必须把两个汉字之间的空格去掉
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3400..=0x4DBF      // 扩展 A
+        | 0x4E00..=0x9FFF    // 基本区
+        | 0xF900..=0xFAFF    // 兼容汉字
+    )
+}
+
+/// 统一空白：制表/连续空格压成一个空格，但**保留换行**（段落边界要留着给"命中上下文"用），
+/// 连续空行压成一行，汉字之间的空格去掉（OCR 产物），最后按字符数截断
 fn normalize(input: &str) -> String {
     let mut out = String::with_capacity(input.len().min(MAX_CHARS * 4));
     let mut last_space = false;
+    let mut last_newline = true; // 开头不留空行
+    let mut last_char = '\0';
     let mut count = 0usize;
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
         let ch = match ch {
-            '\n' | '\r' | '\t' | '\u{0}' => ' ',
-            c if c.is_control() => continue,
+            '\r' => '\n',
+            '\t' | '\u{0}' => ' ',
+            c if c.is_control() && c != '\n' => continue,
             c => c,
         };
-        if ch == ' ' {
-            if last_space {
+        if ch == '\n' {
+            if last_newline {
+                continue;
+            }
+            // 去掉行尾多余空格再换行
+            while out.ends_with(' ') {
+                out.pop();
+                count = count.saturating_sub(1);
+            }
+            out.push('\n');
+            last_newline = true;
+            last_space = false;
+            last_char = '\n';
+            count += 1;
+        } else if ch == ' ' {
+            if last_space || last_newline {
+                continue;
+            }
+            // OCR 中文在字间插空格：两侧都是汉字就丢掉这个空格，否则搜不到连续词
+            let next_is_cjk = chars.peek().copied().map(is_cjk).unwrap_or(false);
+            if is_cjk(last_char) && next_is_cjk {
                 continue;
             }
             last_space = true;
+            out.push(' ');
+            count += 1;
+            last_char = ' ';
         } else {
             last_space = false;
+            last_newline = false;
+            out.push(ch);
+            count += 1;
+            last_char = ch;
         }
-        out.push(ch);
-        count += 1;
         if count >= MAX_CHARS {
             break;
         }
@@ -211,7 +337,19 @@ mod tests {
     #[test]
     fn decodes_entities_and_collapses_whitespace() {
         assert_eq!(decode_entities("a &amp; b &lt;c&gt;"), "a & b <c>");
-        assert_eq!(normalize("a\n\n  b\tc"), "a b c");
+        // 空格与制表折叠，但换行要留着（段落边界供命中上下文使用）
+        assert_eq!(normalize("a\n\n  b\tc"), "a\nb c");
+        assert_eq!(normalize("第一段\r\n\r\n第二段"), "第一段\n第二段");
+        // OCR 产物：汉字之间的空格要去掉，英文单词之间的要留着
+        assert_eq!(normalize("封 装 须 知 Hello World"), "封装须知 Hello World");
+        assert_eq!(normalize("设备 清单：25MN 液压机"), "设备清单：25MN 液压机");
+    }
+
+    #[test]
+    fn docx_paragraphs_keep_line_breaks() {        let xml = r#"<w:body><w:p><w:r><w:t>设备清单</w:t></w:r></w:p><w:p><w:r><w:t>第二段</w:t></w:r></w:p></w:body>"#;
+        let text = normalize(&collect_docx_paragraphs(xml));
+        let paras: Vec<&str> = text.split('\n').collect();
+        assert_eq!(paras, vec!["设备清单", "第二段"]);
     }
 
     #[test]

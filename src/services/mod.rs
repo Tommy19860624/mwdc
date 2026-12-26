@@ -1301,13 +1301,19 @@ fn fulltext_excluded(cfg: &serde_json::Value, path: &str) -> bool {
     })
 }
 
+/// 预热管线的扩展名白名单：文本 + Office + PDF；`ocrImages` 打开后把图片也算进来
+fn fulltext_exts(cfg: &serde_json::Value) -> Vec<String> {
+    let with_images = cfg.get("ocrImages").and_then(|v| v.as_bool()).unwrap_or(false);
+    fulltext::supported_exts_with(with_images)
+}
+
 /// 后台全文索引的一轮：抽一批正文写进 FTS5。扫描时让路，抽不出文本的只记状态不重试。
 pub fn fulltext_sweep_impl(
     state: &AppState,
     limit: Option<i64>,
 ) -> Result<db::FulltextStatus, String> {
     let cfg = config::load_app_config(&state.paths);
-    let exts = fulltext::supported_exts();
+    let exts = fulltext_exts(&cfg);
     let max_bytes = cfg
         .get("fulltextMaxFileMb")
         .and_then(|v| v.as_i64())
@@ -1318,9 +1324,17 @@ pub fn fulltext_sweep_impl(
     if cfg.get("fulltextEnabled").and_then(|v| v.as_bool()) == Some(false) {
         return db::fulltext_status(&state.db_path, &exts, None, max_bytes);
     }
-    let batch = limit
+    let mut batch = limit
         .unwrap_or_else(|| cfg.get("fulltextBatchSize").and_then(|v| v.as_i64()).unwrap_or(30))
         .clamp(1, 500);
+    // PDF / 图片要渲染 + OCR，单份可能就是几秒到几十秒，一批不能太大，
+    // 否则后台线程长期被占住、其它目录的进度迟迟不动
+    let slow = exts
+        .iter()
+        .any(|e| e == "pdf" || fulltext::IMAGE_EXTS.contains(&e.as_str()));
+    if slow {
+        batch = batch.min(6);
+    }
 
     let scope = state
         .current_dir
@@ -1363,7 +1377,8 @@ pub fn get_fulltext_status(
     state: &AppState,
 ) -> Result<db::FulltextStatus, String> {
     let max_bytes = fulltext_max_bytes(state);
-    db::fulltext_status(&state.db_path, &fulltext::supported_exts(), None, max_bytes)
+    let cfg = config::load_app_config(&state.paths);
+    db::fulltext_status(&state.db_path, &fulltext_exts(&cfg), None, max_bytes)
 }
 
 /// 预热允许处理的最大单文件大小（配置里可改，默认 20MB）
@@ -1384,6 +1399,21 @@ pub fn search_fulltext_files(
     state: &AppState,
 ) -> Result<Vec<db::FulltextHit>, String> {
     db::search_fulltext(&state.db_path, &query, limit.unwrap_or(30))
+}
+
+/// 命中上下文：拿到命中段前后各 radius 段（默认 3 段）
+pub fn fulltext_context(
+    file_id: i64,
+    keyword: String,
+    radius: Option<usize>,
+    state: &AppState,
+) -> Result<db::FulltextContext, String> {
+    db::fulltext_context(
+        &state.db_path,
+        file_id,
+        &keyword,
+        radius.unwrap_or(3).clamp(0, 10),
+    )
 }
 
 /// 前端每次导航上报当前目录，预热队列据此优先处理“正在看的这一摊”（设计文档 6.12.2）

@@ -359,14 +359,58 @@ pub fn split_snippet(text: &str, keyword: &str) -> (String, String, String) {
     (before, hit, after)
 }
 
-/// 打开文件 / 打开所在位置：沿用 ShellExecute，与 Tauri 版一致
-pub fn open_path(path: &str) {    let _ = std::process::Command::new("explorer").arg(path).spawn();
+/// 打开文件 / 打开所在位置
+///
+/// 以前是 `Command::new("explorer").arg(path)`：每点一次就多起一个 explorer 进程，
+/// 路径里带逗号还会被 explorer 当参数拆开。改用 ShellExecuteW 直接交给外壳，
+/// 不产生额外进程、路径原样传递，也不会把界面线程卡在 DDE 上（放到短线程里执行）。
+pub fn open_path(path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let target = path.to_string();
+    std::thread::spawn(move || shell_execute(&target, None));
 }
 
 pub fn reveal_path(path: &str) {
-    let _ = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path))
-        .spawn();
+    if path.trim().is_empty() {
+        return;
+    }
+    let target = path.to_string();
+    std::thread::spawn(move || shell_execute("explorer.exe", Some(&target)));
+}
+
+#[cfg(windows)]
+fn shell_execute(target: &str, select: Option<&str>) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb = HSTRING::from("open");
+    let file = HSTRING::from(target);
+    let params = select
+        .map(|p| HSTRING::from(format!("/select,\"{}\"", p)))
+        .unwrap_or_default();
+    let params_ptr = if params.is_empty() {
+        windows::core::PCWSTR::null()
+    } else {
+        windows::core::PCWSTR(params.as_ptr())
+    };
+    unsafe {
+        ShellExecuteW(
+            None,
+            &verb,
+            &file,
+            params_ptr,
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_execute(target: &str, _select: Option<&str>) {
+    let _ = std::process::Command::new("explorer").arg(target).spawn();
 }
 
 pub fn now_point() -> gpui::Point<gpui::Pixels> {
