@@ -1,26 +1,32 @@
 MWDC License
 Copyright (c) 2025-2026 Yangming <ym_aspnet@outlook.com>
-All rights reserved.
 
-This is NOT an open-source license. The source code is published for reading,
-learning and issue reporting only.
+本软件永久免费使用。源码公开是为了让人可以审阅，不是开源许可。
+MWDC is free to use. The source code is published for review, not under an
+open-source license.
 
-1. 允许 / Permitted
+1. 免费使用 / Free to use
 
-   - 阅读、学习、fork 本仓库用于个人非商业研究。
-   - 在本仓库提 Issue、提 Pull Request。
-   - 从 Releases 下载可执行程序，在任意台数的 Windows 设备上用于个人或
-     单位内部的文件管理工作（正式使用需按程序内提示获取授权码）。
+   - 个人使用、单位内部使用，均不收费：不限设备台数、无需授权码、无需注册账号。
+   - 可将安装包或绿色版 exe 原样转发给他人（请转发原始下载链接或未经修改的原始文件）。
+   - 允许在公司或组织内部推广、写文章或制作视频介绍本软件。
 
-2. 禁止 / Not permitted
+2. 源码 / Source code
 
-   - 将本项目的源码、编译产物或改编版本用于商业分发、销售、租赁、捆绑销售。
-   - 重新打包、改名后对外发布，或作为其它产品的一部分提供下载。
-   - 移除或绕过程序中的授权校验、版权声明、版本信息。
+   - 允许阅读、学习，fork 本仓库用于个人研究，提交 Issue 与 Pull Request。
+   - 禁止重新打包发布、改名后对外发布，或作为其它产品的一部分提供下载。
+   - 禁止移除或篡改版权声明、版本信息与作者署名。
 
-3. 免责声明 / Disclaimer
+3. 禁止 / Not permitted
+
+   - 将本软件或其源码、编译产物用于商业分发、销售、租赁、捆绑销售。
+   - 以本软件为基础提供收费的部署、集成或运维服务（定制开发请先联系作者）。
+   - 声称本软件为他人作品，或用于任何违法用途。
+
+4. 免责声明 / Disclaimer
 
    本软件按“现状”提供，不附带任何明示或暗示的担保。因使用本软件导致的
-   数据丢失、业务中断或其它损失，作者不承担责任。
+   数据丢失、业务中断或其它损失，作者不承担责任。索引库可以随时重建，
+   程序不会修改、移动或删除磁盘上的用户文件。
 
-如需商业授权、二次开发授权或定制，请联系 ym_aspnet@outlook.com。
+如需将本软件集成进商业产品，或需要定制开发，请联系 ym_aspnet@outlook.com。
