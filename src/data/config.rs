@@ -191,6 +191,8 @@ const PATCHABLE_KEYS: &[&str] = &[
     "typePreset",
     // 设计文档 3.7 / 6.10 / 6.12：快速搜索与哈希、全文索引的开关
     "quickSearchHotkey",
+    // Ctrl+F1 全局搜索浮层每个页签最多显示多少条（4.0.11 起可调，默认 30）
+    "quickLimit",
     "hashSweepEnabled",
     "hashBatchSize",
     "hashMaxFileMb",

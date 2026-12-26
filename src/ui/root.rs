@@ -1743,11 +1743,14 @@ impl RootView {
             self.quick_selected = 0;
             return;
         }
+        // 4.0.11：结果上限不再写死（原来名称命中 30、正文命中 20），改成配置项 quickLimit。
+        // 两个页签共用同一个上限，改动即时生效，改完再按一次 Ctrl+F1 就是新数量。
+        let limit = self.cfg_i64("quickLimit", 30).clamp(5, 500);
         let (from, to) = (None, None);
         let (items, _) = match services::search_files(
             keyword.clone(),
             1,
-            30,
+            limit,
             from,
             to,
             Some("time".into()),
@@ -1758,8 +1761,7 @@ impl RootView {
             Err(_) => (Vec::new(), 0),
         };
         self.quick_results = items;
-        // 右栏正文命中最多取 20 条，一屏滚动就能翻完
-        self.quick_hits = services::search_fulltext_files(keyword.clone(), Some(20), &self.state)
+        self.quick_hits = services::search_fulltext_files(keyword.clone(), Some(limit), &self.state)
             .unwrap_or_default()
             .into_iter()
             .map(|hit| (hit.file, hit.snippet))
@@ -5047,6 +5049,7 @@ impl RootView {
                             .flex_wrap()
                             .items_start()
                             .content_start()
+                            .w_full()
                             .gap(px(font::s(12.0)))
                             .pb(px(18.0));
                         for &i in ids {
@@ -5078,6 +5081,7 @@ impl RootView {
                 let mut line = div()
                     .flex()
                     .items_start()
+                    .w_full()
                     .gap(px(font::s(20.0)))
                     .h(px(row_h))
                     .flex_shrink_0();
@@ -5107,6 +5111,9 @@ impl RootView {
 
         // 表头可点击排序：点同一列切升降序；排序箭头用 Fluent 的上下箭头图标。
         // 4.0.9 起表头放在滚动区外面钉住，往下翻十几屏也还能点排序。
+        // 4.0.10 修错位：表头原来只留 10px 内距，而列表正文在滚动列表上另加了 14px 左右内距，
+        // 于是表头整体比行内容左偏 14px、右端也差 14px。表头内距改成 14 + 10 = 24，
+        // 与「正文 14 + 行 10」同宽，四列才对得上。
         let sort_key = self.sort_key.clone();
         let sort_order = self.sort_order.clone();
         let mut header = div()
@@ -5115,7 +5122,7 @@ impl RootView {
             .gap(px(12.0))
             .h(px(font::s(32.0)))
             .flex_shrink_0()
-            .px(px(10.0))
+            .px(px(24.0))
             .border_b_1()
             .border_color(theme.line)
             .text_size(font::tsize(font::CAPTION))
@@ -5220,6 +5227,10 @@ impl RootView {
             .flex()
             .items_center()
             .gap(px(12.0))
+            // 行宽必须自己撑满：虚拟列表给每个 item 的宽度是按内容来的，
+            // 不写 w_full 时整行会缩成"图标 + 文件名"的自然宽度，
+            // 后面三列跟着往左跑，和表头完全对不上。
+            .w_full()
             // 行高 38 + 上下 0 内距：比之前的 32 舒展，一屏仍能看 13 行
             .h(px(font::s(38.0)))
             .flex_shrink_0()
@@ -5340,6 +5351,7 @@ impl RootView {
         div()
             .flex()
             .justify_center()
+            .w_full()
             .py(px(12.0))
             .child(
                 div()
@@ -6607,6 +6619,8 @@ impl RootView {
             let click_action = self.cfg_str("singleClickAction", "detail");
             let double_open = self.cfg_bool("doubleClickOpen", true);
             let date_group = self.cfg_bool("dateGroup", true);
+            // 4.0.11：Ctrl+F1 全局搜索的结果上限，可调（默认 30，范围 5~500，档位见下）
+            let quick_limit = self.cfg_i64("quickLimit", 30).clamp(5, 500);
 
             let view_seg = segmented(
                 vec![
@@ -6637,6 +6651,24 @@ impl RootView {
                     this.page_size = size;
                     this.set_cfg("pageSize", serde_json::json!(size), cx);
                     this.reload(cx);
+                },
+            );
+            let limit_seg = segmented(
+                vec![
+                    ("10", "10 条"),
+                    ("20", "20 条"),
+                    ("30", "30 条"),
+                    ("50", "50 条"),
+                    ("100", "100 条"),
+                ],
+                &quick_limit.to_string(),
+                theme,
+                cx,
+                |this, key, cx| {
+                    let n: i64 = key.parse().unwrap_or(30);
+                    this.set_cfg("quickLimit", serde_json::json!(n), cx);
+                    this.toast = Some((format!("全局搜索上限已改为 {n} 条"), Instant::now()));
+                    cx.notify();
                 },
             );
             let click_seg = segmented(
@@ -6671,6 +6703,13 @@ impl RootView {
                             "每页数量",
                             "一次查询加载多少条，越大越占内存",
                             size_seg,
+                            theme,
+                        )
+                        .into_any_element(),
+                        widgets::setting_row(
+                            "全局搜索结果上限",
+                            "Ctrl+F1 浮层里「名称命中 / 正文命中」各最多列多少条",
+                            limit_seg,
                             theme,
                         )
                         .into_any_element(),
