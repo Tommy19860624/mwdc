@@ -19,6 +19,18 @@ use windows::Storage::{FileAccessMode, StorageFile};
 pub const MAX_PDF_PAGES: u32 = 20;
 /// 渲染宽度：大一点 OCR 更准，1400 是清晰度和速度的折中
 const RENDER_WIDTH: u32 = 1400;
+/// 小图不做 OCR：短边不到 140px、或总像素不到 4 万（约 200×200）的图，
+/// 上面连一行像样的字都放不下（图标、缩略图、表情包、头像），
+/// 识别出来也只是一两个字母，纯烧 CPU。这类直接记「不抽取」，不再进队列。
+const MIN_IMAGE_SIDE: u32 = 140;
+const MIN_IMAGE_PIXELS: u64 = 40_000;
+
+thread_local! {
+    /// 每个工作线程的 COM 套间只初始化一次（MTA，可多线程并发调用 WinRT）
+    static COM_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// OCR 引擎按线程缓存：建引擎要查语言包，几百毫秒起步，不能每个文件重建
+    static ENGINE: std::cell::RefCell<Option<OcrEngine>> = const { std::cell::RefCell::new(None) };
+}
 
 /// 极简同步等待：WinRT 的 IAsyncOperation 只实现了 IntoFuture，
 /// 这里自己 park/unpark 地把它跑完，省一个 futures 依赖
@@ -49,11 +61,27 @@ fn block_on<F: std::future::IntoFuture>(fut: F) -> F::Output {
 }
 
 fn com_init() {
-    // 抽取都跑在后台线程；重复初始化是幂等的，失败也不致命（已有其它套间就沿用）
-    unsafe {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    // 抽取都跑在后台线程；每个线程的套间只初始化一次，重复调用是幂等的但没必要
+    COM_READY.with(|done| {
+        if done.get() {
+            return;
+        }
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        done.set(true);
+    });
+}
+
+/// 本线程的 OCR 引擎（首次创建后复用）
+fn engine_cached() -> Option<OcrEngine> {
+    if let Some(existing) = ENGINE.with(|slot| slot.borrow().clone()) {
+        return Some(existing);
     }
+    let fresh = ocr_engine()?;
+    ENGINE.with(|slot| *slot.borrow_mut() = Some(fresh.clone()));
+    Some(fresh)
 }
 
 /// 建一个 OCR 引擎：优先简体中文，装不了再跟随系统语言
@@ -100,7 +128,7 @@ pub fn extract_pdf(path: &str, max_chars: usize) -> Option<String> {
             .map(block_on)
             .and_then(|r| r.ok())?;
         let doc = PdfDocument::LoadFromFileAsync(&file).ok().map(block_on).and_then(|r| r.ok())?;
-        let engine = ocr_engine()?;
+        let engine = engine_cached()?;
         let pages = doc.PageCount().ok()?.min(MAX_PDF_PAGES);
         let mut out = String::new();
         for i in 0..pages {
@@ -159,8 +187,16 @@ pub fn extract_image(path: &str) -> Option<String> {
             .ok()
             .map(block_on)
             .and_then(|r| r.ok())?;
+        // 分级：小图不值得认字（图标 / 缩略图 / 表情包 / 头像），
+        // 直接用宽高判定，比"先认一遍再看结果为空"省掉整份 OCR 开销
+        let w = decoder.PixelWidth().unwrap_or(0);
+        let h = decoder.PixelHeight().unwrap_or(0);
+        if w > 0 && h > 0 && (w.min(h) < MIN_IMAGE_SIDE || (w as u64) * (h as u64) < MIN_IMAGE_PIXELS)
+        {
+            return None;
+        }
         let bitmap = decoder.GetSoftwareBitmapAsync().ok().map(block_on).and_then(|r| r.ok())?;
-        let engine = ocr_engine()?;
+        let engine = engine_cached()?;
         recognize(&engine, &bitmap)
     }
 }

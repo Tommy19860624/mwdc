@@ -25,14 +25,17 @@ pub const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff",
 ];
 
-/// 当前能抽取正文的扩展名（不带点、小写）。`with_images` 决定要不要把图片算进来。
-pub fn supported_exts_with(with_images: bool) -> Vec<String> {
+/// 当前能抽取正文的扩展名（不带点、小写）。
+/// `with_pdf` / `with_images` 是两个重活开关，关掉就从白名单里去掉，队列与进度环的口径一起变。
+pub fn supported_exts_with(with_pdf: bool, with_images: bool) -> Vec<String> {
     let mut list: Vec<String> = TEXT_EXTS
         .iter()
         .chain(OFFICE_EXTS.iter())
-        .chain(PDF_EXTS.iter())
         .map(|s| s.to_string())
         .collect();
+    if with_pdf {
+        list.extend(PDF_EXTS.iter().map(|s| s.to_string()));
+    }
     if with_images {
         list.extend(IMAGE_EXTS.iter().map(|s| s.to_string()));
     }
@@ -41,7 +44,7 @@ pub fn supported_exts_with(with_images: bool) -> Vec<String> {
 
 /// 默认口径：文本 + Office + PDF（不含图片）
 pub fn supported_exts() -> Vec<String> {
-    supported_exts_with(false)
+    supported_exts_with(true, false)
 }
 
 #[allow(dead_code)]

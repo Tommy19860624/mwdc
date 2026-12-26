@@ -197,6 +197,10 @@ const PATCHABLE_KEYS: &[&str] = &[
     "fulltextEnabled",
     "fulltextMaxFileMb",
     "fulltextExcludeDirs",
+    // 正文抽取的两个重活开关：PDF 渲染识别（默认开）、图片 OCR（默认关）
+    "fulltextPdf",
+    "ocrImages",
+    "warmConcurrency",
     "versionTokens",
     // 设计文档 3.11：浅色 / 暗色 / 跟随系统
     "theme",

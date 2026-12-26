@@ -1301,13 +1301,41 @@ fn fulltext_excluded(cfg: &serde_json::Value, path: &str) -> bool {
     })
 }
 
-/// 预热管线的扩展名白名单：文本 + Office + PDF；`ocrImages` 打开后把图片也算进来
+/// 预热管线的扩展名白名单：文本 + Office；PDF 由 `fulltextPdf`（默认开）控制、
+/// 图片由 `ocrImages`（默认关）控制——两项都是重活，用户关掉就不再进队列。
 fn fulltext_exts(cfg: &serde_json::Value) -> Vec<String> {
+    let with_pdf = cfg
+        .get("fulltextPdf")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let with_images = cfg.get("ocrImages").and_then(|v| v.as_bool()).unwrap_or(false);
-    fulltext::supported_exts_with(with_images)
+    fulltext::supported_exts_with(with_pdf, with_images)
+}
+
+/// 预热并发数：配置 warmConcurrency（0 = 自动）。
+/// 自动按"核数 - 1"取，最多 4——OCR 是纯 CPU 活，开到 4 以上只会让前台跟着卡，
+/// 吞吐却上不去（一台机器就那么多核）。
+fn warm_concurrency(cfg: &serde_json::Value) -> usize {
+    let manual = cfg
+        .get("warmConcurrency")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if manual > 0 {
+        return (manual as usize).clamp(1, 8);
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    // 28 逻辑核的机器上只开 4 条是白白浪费：按核数给足，但留 1 个核给前台，
+    // 上限 8（OCR 每线程一个引擎 + 页面位图，8 条已能吃满磁盘与内存带宽，
+    // 再往上加收益很小、内存涨得快）。
+    cores.saturating_sub(1).clamp(1, 8)
 }
 
 /// 后台全文索引的一轮：抽一批正文写进 FTS5。扫描时让路，抽不出文本的只记状态不重试。
+///
+/// 4.0.8 起这一批是**并行**做的：把待办按并发数切片，几个线程各认各的图、各写各的库。
+/// 单线程一轮只推进一个文件，一片几千张的图片要排几个小时，用户等不起。
 pub fn fulltext_sweep_impl(
     state: &AppState,
     limit: Option<i64>,
@@ -1324,16 +1352,17 @@ pub fn fulltext_sweep_impl(
     if cfg.get("fulltextEnabled").and_then(|v| v.as_bool()) == Some(false) {
         return db::fulltext_status(&state.db_path, &exts, None, max_bytes);
     }
+    let conc = warm_concurrency(&cfg);
     let mut batch = limit
         .unwrap_or_else(|| cfg.get("fulltextBatchSize").and_then(|v| v.as_i64()).unwrap_or(30))
         .clamp(1, 500);
-    // PDF / 图片要渲染 + OCR，单份可能就是几秒到几十秒，一批不能太大，
-    // 否则后台线程长期被占住、其它目录的进度迟迟不动
+    // PDF / 图片要渲染 + OCR，单份可能就是几秒到几十秒。并行之后一批可以放大到
+    // 并发数的 3 倍：整体耗时约等于"最慢那一片"，而不是逐个相加。
     let slow = exts
         .iter()
         .any(|e| e == "pdf" || fulltext::IMAGE_EXTS.contains(&e.as_str()));
     if slow {
-        batch = batch.min(6);
+        batch = batch.min((conc as i64 * 3).max(6)).min(24);
     }
 
     let scope = state
@@ -1349,14 +1378,42 @@ pub fn fulltext_sweep_impl(
         if scope.is_empty() { None } else { Some(scope.as_str()) },
     )?;
     let handled = pending.len();
-    for (id, path, ext) in pending {
-        if fulltext_excluded(&cfg, &path) {
-            db::mark_fulltext_skipped(&state.db_path, id)?;
-            continue;
-        }
-        match fulltext::extract(&path, &ext) {
-            Some(text) => db::set_fulltext(&state.db_path, id, &text)?,
-            None => db::mark_fulltext_skipped(&state.db_path, id)?,
+
+    if handled > 1 && conc > 1 {
+        let db_path = state.db_path.clone();
+        let chunks = split_evenly(pending, conc);
+        std::thread::scope(|s| {
+            for chunk in chunks {
+                let cfg = cfg.clone();
+                let db_path = db_path.clone();
+                s.spawn(move || {
+                    for (id, path, ext) in chunk {
+                        if fulltext_excluded(&cfg, &path) {
+                            let _ = db::mark_fulltext_skipped(&db_path, id);
+                            continue;
+                        }
+                        match fulltext::extract(&path, &ext) {
+                            Some(text) => {
+                                let _ = db::set_fulltext(&db_path, id, &text);
+                            }
+                            None => {
+                                let _ = db::mark_fulltext_skipped(&db_path, id);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (id, path, ext) in pending {
+            if fulltext_excluded(&cfg, &path) {
+                db::mark_fulltext_skipped(&state.db_path, id)?;
+                continue;
+            }
+            match fulltext::extract(&path, &ext) {
+                Some(text) => db::set_fulltext(&state.db_path, id, &text)?,
+                None => db::mark_fulltext_skipped(&state.db_path, id)?,
+            }
         }
     }
     // 一批做完顺手清理已删除文件的正文，避免虚表只增不减
@@ -1364,6 +1421,16 @@ pub fn fulltext_sweep_impl(
         let _ = db::prune_fulltext(&state.db_path);
     }
     db::fulltext_status(&state.db_path, &exts, None, max_bytes)
+}
+
+/// 把待办按并发数切成大小均匀的几片（大文件集中在一片会让其它线程早早干完闲着）
+fn split_evenly<T>(items: Vec<T>, parts: usize) -> Vec<Vec<T>> {
+    let parts = parts.max(1).min(items.len().max(1));
+    let mut buckets: Vec<Vec<T>> = (0..parts).map(|_| Vec::new()).collect();
+    for (i, item) in items.into_iter().enumerate() {
+        buckets[i % parts].push(item);
+    }
+    buckets
 }
 
 pub fn fulltext_sweep(
@@ -1382,14 +1449,107 @@ pub fn get_fulltext_status(
 }
 
 /// 预热允许处理的最大单文件大小（配置里可改，默认 20MB）
-fn fulltext_max_bytes(state: &AppState) -> i64 {
-    let cfg = config::load_app_config(&state.paths);
+fn fulltext_max_bytes(state: &AppState) -> i64 {    let cfg = config::load_app_config(&state.paths);
     cfg.get("fulltextMaxFileMb")
         .and_then(|v| v.as_i64())
         .unwrap_or(20)
         .max(1)
         * 1024
         * 1024
+}
+
+/// 预热的一个分项（文本文档 / PDF / 图片 OCR）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WarmPart {
+    /// text / pdf / image
+    pub key: String,
+    pub label: String,
+    pub total: i64,
+    pub done: i64,
+    pub percent: i64,
+    /// 这一项在设置里是否开启；关掉的不进队列，显示成「已关闭」
+    pub enabled: bool,
+}
+
+/// 预热分项明细 + 速度 + 剩余时间，给左下角预热环的悬浮小框用
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WarmDetail {
+    pub parts: Vec<WarmPart>,
+    pub total: i64,
+    pub done: i64,
+    pub percent: i64,
+    /// 最近速度（个/分钟），0 表示这几分钟没动静
+    pub rate_per_min: i64,
+    /// 预计剩余秒数；None = 已做完 / 已暂停 / 算不出速度
+    pub eta_secs: Option<i64>,
+    /// 全文检索总开关被关掉
+    pub paused: bool,
+}
+
+fn owned(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// 预热分项：三类分开统计，分母与后台队列同一口径（关掉的项按 0 处理并标记 enabled=false）
+pub fn warm_detail(state: &AppState, scope: Option<&str>) -> Result<WarmDetail, String> {
+    let cfg = config::load_app_config(&state.paths);
+    let paused = !cfg
+        .get("fulltextEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let pdf_on = cfg
+        .get("fulltextPdf")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let image_on = cfg.get("ocrImages").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_bytes = fulltext_max_bytes(state);
+
+    let mut text_exts = owned(fulltext::TEXT_EXTS);
+    text_exts.extend(owned(fulltext::OFFICE_EXTS));
+
+    let mut parts: Vec<WarmPart> = Vec::new();
+    for (key, label, exts, enabled) in [
+        ("text", "文本文档", text_exts, true),
+        ("pdf", "PDF 索引", owned(fulltext::PDF_EXTS), pdf_on),
+        ("image", "图片 OCR", owned(fulltext::IMAGE_EXTS), image_on),
+    ] {
+        let (total, done) = if enabled && !paused {
+            let st = db::fulltext_status(&state.db_path, &exts, scope, max_bytes)?;
+            (st.total, st.done)
+        } else {
+            (0, 0)
+        };
+        parts.push(WarmPart {
+            key: key.to_string(),
+            label: label.to_string(),
+            total,
+            done,
+            percent: percent(done, total),
+            enabled,
+        });
+    }
+
+    let total: i64 = parts.iter().map(|p| p.total).sum();
+    let done: i64 = parts.iter().map(|p| p.done).sum();
+    let remaining = (total - done).max(0);
+    // 速度按最近 10 分钟的入库条数折算；一轮预热 25 秒抽一批，取样窗口要足够宽才稳定
+    let recent = db::recent_state_count(&state.db_path, 10).unwrap_or(0);
+    let rate = (recent as f64 / 10.0).round() as i64;
+    let eta_secs = if paused || remaining == 0 || rate <= 0 {
+        None
+    } else {
+        Some(((remaining as f64 / rate as f64) * 60.0).round() as i64)
+    };
+
+    Ok(WarmDetail {
+        parts,
+        total,
+        done,
+        percent: percent(done, total),
+        rate_per_min: rate,
+        eta_secs,
+        paused,
+    })
 }
 
 /// 内容搜索：供快速搜索浮层的“内容”页签使用
@@ -1544,12 +1704,14 @@ pub fn get_index_status(
     scope: Option<String>,
     state: &AppState,
 ) -> Result<IndexStatus, String> {
-    let exts = fulltext::supported_exts();
+    let cfg = config::load_app_config(&state.paths);
+    // 进度环的分母必须和后台队列同一口径：PDF / 图片开关一变，环跟着变
+    let exts = fulltext_exts(&cfg);
     let max_bytes = fulltext_max_bytes(state);
     let report = state.control.snapshot();
     // 预热在设置里被关掉时，队列永远不会再推进，环会一直卡在某个红色百分比上。
     // 这种情况按“没有待预热”处理，环直接显示 100（灰掉也可以，但别留一个永远不动的红）。
-    let warm_enabled = config::load_app_config(&state.paths)
+    let warm_enabled = cfg
         .get("fulltextEnabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);

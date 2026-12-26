@@ -28,6 +28,30 @@ use std::time::{Duration, Instant};
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
 
+    // 诊断入口：mwdc.exe --probe-warm [目录]
+    // 打印预热分项（文本文档 / PDF / 图片 OCR）与速度、剩余时间，核对左下角小框的数据来源
+    if argv.len() >= 2 && argv[1] == "--probe-warm" {
+        let scope = argv.get(2).cloned();
+        match config::init() {
+            Ok(paths) => {
+                let _ = db::initialize(&paths.db);
+                let state = AppState::new(paths);
+                match services::warm_detail(&state, scope.as_deref()) {
+                    Ok(d) => {
+                        println!("paused={} total={} done={} percent={} rate={}/min eta={:?}",
+                            d.paused, d.total, d.done, d.percent, d.rate_per_min, d.eta_secs);
+                        for p in &d.parts {
+                            println!("  {:<8} enabled={} {} / {} ({}%)", p.label, p.enabled, p.done, p.total, p.percent);
+                        }
+                    }
+                    Err(e) => println!("查询失败：{e}"),
+                }
+            }
+            Err(e) => println!("数据目录初始化失败：{e}"),
+        }
+        return;
+    }
+
     // 诊断入口：mwdc.exe --probe-ocr <文件路径>
     // 直接跑一遍 PDF/图片抽取，把结果前 400 字打出来，便于核对 OCR 是否可用
     if argv.len() >= 3 && argv[1] == "--probe-ocr" {
@@ -163,13 +187,22 @@ fn main() {
     ui::run(state);
 }
 
-/// 后台预热线程：每 3 秒看一次扫描状态，扫完立刻开一轮三倍批量。
+/// 后台预热线程：4.0.8 起改成"流水线"——只要还有待预热的文件就一小批接一小批地做，
+/// 不再像以前那样做完一批歇 25 秒（那 25 秒才是真正的吞吐瓶颈：6 个文件/25 秒）。
+/// 队列见底后退避到 20 秒一探，空闲时不占 CPU。
 fn spawn_warmers(state: Arc<AppState>) {
     std::thread::spawn(move || {
         let mut was_scanning = true;
-        let mut last_run = Instant::now() - Duration::from_secs(60);
+        let mut last_hash = Instant::now() - Duration::from_secs(60);
+        let mut idle_rounds = 0u32;
         loop {
-            std::thread::sleep(Duration::from_secs(3));
+            // 有活时 1.2 秒一轮（给 UI 让出时间片），无活时退避到 20 秒
+            let nap = if idle_rounds >= 3 {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_millis(1200)
+            };
+            std::thread::sleep(nap);
             let scanning = state
                 .control
                 .running
@@ -180,28 +213,38 @@ fn spawn_warmers(state: Arc<AppState>) {
             }
             let just_finished = was_scanning;
             was_scanning = false;
-            let due = last_run.elapsed() >= Duration::from_secs(25);
-            if !just_finished && !due {
-                continue;
-            }
-            last_run = Instant::now();
-            let warm_batch = if just_finished { Some(90) } else { None };
-            if let Ok(batch) = services::hash_sweep_impl(&state, None) {
-                if batch.quick > 0 || batch.full > 0 {
-                    bus::emit(bus::Event::HashProgress(serde_json::json!({
-                        "quick": batch.quick,
-                        "full": batch.full
-                    })));
+
+            // 哈希/同名索引：扫完立刻来一轮大的，平时 25 秒一小轮（这条不需要高频）
+            if just_finished || last_hash.elapsed() >= Duration::from_secs(25) {
+                last_hash = Instant::now();
+                if let Ok(batch) = services::hash_sweep_impl(&state, None) {
+                    if batch.quick > 0 || batch.full > 0 {
+                        bus::emit(bus::Event::HashProgress(serde_json::json!({
+                            "quick": batch.quick,
+                            "full": batch.full
+                        })));
+                    }
                 }
             }
+
+            // 正文预热：一轮做完看队列，见底才退避
+            let warm_batch = if just_finished { Some(60) } else { None };
             match services::fulltext_sweep_impl(&state, warm_batch) {
                 Ok(status) => {
                     bus::emit(bus::Event::FulltextProgress(serde_json::json!({
                         "total": status.total,
                         "done": status.done
                     })));
+                    if status.done >= status.total {
+                        idle_rounds += 1;
+                    } else {
+                        idle_rounds = 0;
+                    }
                 }
-                Err(e) => eprintln!("[mwdc] 正文预热失败：{e}"),
+                Err(e) => {
+                    eprintln!("[mwdc] 正文预热失败：{e}");
+                    idle_rounds += 1;
+                }
             }
         }
     });

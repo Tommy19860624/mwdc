@@ -2326,8 +2326,7 @@ pub fn fulltext_status(
     exts: &[String],
     scope: Option<&str>,
     max_bytes: i64,
-) -> Result<FulltextStatus, String> {
-    if exts.is_empty() {
+) -> Result<FulltextStatus, String> {    if exts.is_empty() {
         return Ok(FulltextStatus { total: 0, done: 0 });
     }
     let conn = connect(path)?;
@@ -2377,8 +2376,26 @@ pub fn fulltext_status(
     Ok(status)
 }
 
-fn like_snippet(content: &str, query: &str) -> String {
-    let lower_content = content.to_lowercase();
+/// 最近 `minutes` 分钟内成功写过正文的文件数。用来估算预热速度（条/分钟），
+/// 从而给出「还剩多久」。用 IndexedAt（写入时由列默认值自动打时间戳）判断，
+/// 不依赖进程内计时，重启后也能算得出来。
+pub fn recent_state_count(path: &str, minutes: i64) -> Result<i64, String> {
+    let minutes = minutes.clamp(1, 1440);
+    with_conn(path, |conn| {
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM File_Text_State
+                  WHERE IndexedAt >= datetime('now','localtime','-{} minutes')",
+                minutes
+            ),
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| e.to_string())
+    })
+}
+
+fn like_snippet(content: &str, query: &str) -> String {    let lower_content = content.to_lowercase();
     let lower_query = query.to_lowercase();
     match lower_content.find(&lower_query) {
         Some(byte_pos) => {

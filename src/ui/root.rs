@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, CursorStyle, Div, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, MouseButton, ObjectFit, ParentElement, SharedString, Styled,
-    Window, WindowControlArea,
+    Focusable, FontWeight, IntoElement, MouseButton, ObjectFit, ParentElement, SharedString,
+    Styled, Window, WindowControlArea,
 };
 
 use crate::bus;
@@ -127,6 +127,13 @@ pub struct RootView {
     /// 监听到文件变化但用户还没刷新（设计文档 8.6：不自动刷列表）
     pending_refresh: Option<String>,
     toast: Option<(String, Instant)>,
+    /// 预热分项明细（鼠标停在预热环上时按需拉取，2 秒内复用上次结果）
+    warm_detail: Option<services::WarmDetail>,
+    warm_detail_at: Option<Instant>,
+    /// 鼠标是否停在预热环上：决定要不要画那张分项小框
+    warm_hover: bool,
+    /// 截图核对用：--warm-hover 启动时置真，真实鼠标位置不再改写 warm_hover
+    warm_hover_debug: bool,
 
     menu: Option<(f32, f32, Vec<(String, MenuAction)>)>,
     dialog: Option<Dialog>,
@@ -161,6 +168,26 @@ pub struct RootView {
     scroll_list: gpui::ScrollHandle,
     scroll_grid: gpui::ScrollHandle,
     scroll_waterfall: gpui::ScrollHandle,
+    // ------------------------------------------------ 4.0.9 内容区虚拟滚动
+    // 以前每个视图都是「把这一页所有文件都建成元素再塞进滚动容器」：一页 200 条还好，
+    // 点几次「加载更多」攒到上千条，滚轮每动一下就要重建上千行（每行五六个 div + 图标 +
+    // tooltip），再叠加布局，就表现为"滚一下顿一下"。现在只渲染视口内那十几行。
+    /// 类型筛选后真正要显示的 items 下标（避免每帧整份 clone）
+    shown_ids: Vec<usize>,
+    /// 上面这份下标是按哪个类型筛的、按哪一版 items 算的
+    shown_chip: String,
+    shown_ver: u64,
+    /// items 每变一次就 +1（reload / 加载更多 / 排序重查）
+    items_ver: u64,
+    /// 内容区虚拟列表：行数随视图变化，只渲染可见行
+    list_state: gpui::ListState,
+    /// 当前视图共有多少"行"（列表=每文件一行；网格/瀑布流=每屏一行）
+    rows: usize,
+    /// 算 rows 时用的列数与视图，列数变了（窗口拉宽 / 字号变了）就得重排
+    rows_cols: usize,
+    rows_view: ViewMode,
+    /// 瀑布流的平面化计划（分组标题行 + 卡片行 + 加载更多行）
+    wf_rows: Vec<WfRow>,
     /// 侧栏清单的滚动手柄：整理页几百组时右侧要出现滚动条
     scroll_sidebar: gpui::ScrollHandle,
     /// 内容区（滚动态容器）的实际宽度，由 canvas prepaint 每帧回填：
@@ -504,6 +531,10 @@ impl RootView {
             )),
             pending_refresh: None,
             toast: None,
+            warm_detail: None,
+            warm_detail_at: None,
+            warm_hover: false,
+            warm_hover_debug: false,
             menu: None,
             dialog: None,
             x_button_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
@@ -521,6 +552,15 @@ impl RootView {
             scroll_grid: gpui::ScrollHandle::new(),
             scroll_waterfall: gpui::ScrollHandle::new(),
             scroll_sidebar: gpui::ScrollHandle::new(),
+            shown_ids: Vec::new(),
+            shown_chip: String::new(),
+            shown_ver: u64::MAX,
+            items_ver: 0,
+            list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.0)),
+            rows: 0,
+            rows_cols: 0,
+            rows_view: view_mode,
+            wf_rows: Vec::new(),
             content_w: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             status_at: Instant::now(),
             splash_start: Some(Instant::now()),
@@ -569,9 +609,144 @@ impl RootView {
             |this, _input, _event: &InputSubmitted, cx| this.add_custom_exts(cx),
         ));
         view.start_ticker(window, cx);
+        // 调试/截图用：MWDC_WARM_HOVER=1 或命令行 --warm-hover 强制显示预热分项小框
+        // （本机 shell 无法注入真实 hover 事件）
+        if std::env::var("MWDC_WARM_HOVER").is_ok() || std::env::args().any(|a| a == "--warm-hover") {
+            view.warm_hover_debug = true;
+            view.warm_hover = true;
+            view.warm_detail = services::warm_detail(&view.state, view.scope_path().as_deref()).ok();
+            view.warm_detail_at = Some(Instant::now());
+        }
         view.start_splash(window, cx);
         view.apply_start_overrides(cx);
         view
+    }
+
+    /// 拉预热分项明细（鼠标停在预热环上时调用）。
+    /// 里面是三次 COUNT，不能每帧查：2 秒内的结果直接复用。
+    fn ensure_warm_detail(&mut self, cx: &mut Context<Self>) {
+        let fresh = self
+            .warm_detail_at
+            .map(|t| t.elapsed() < Duration::from_secs(2))
+            .unwrap_or(false);
+        if fresh && self.warm_detail.is_some() {
+            return;
+        }
+        self.warm_detail = services::warm_detail(&self.state, self.scope_path().as_deref()).ok();
+        self.warm_detail_at = Some(Instant::now());
+        cx.notify();
+    }
+
+    /// 预热环左侧那张分项小框：文本文档 / PDF / 图片 OCR 各自的进度，加快度与剩余时间
+    fn render_warm_popover(&self) -> Option<AnyElement> {
+        if !self.warm_hover {
+            return None;
+        }
+        let d = self.warm_detail.as_ref()?;
+        let theme = self.theme;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for part in &d.parts {
+            let accent = ring_color(part.percent as f32, theme);
+            let (right, bar_pct) = if !part.enabled {
+                ("已关闭".to_string(), 0.0)
+            } else if part.total == 0 {
+                ("无待办".to_string(), 100.0)
+            } else {
+                (
+                    format!("{} / {} · {}%", part.done, part.total, part.percent),
+                    part.percent as f32,
+                )
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .text_size(font::tsize(font::SMALL))
+                                    .text_color(if part.enabled { theme.text_1 } else { theme.text_3 })
+                                    .child(part.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(font::tsize(font::SMALL - 0.5))
+                                    .text_color(if !part.enabled { theme.text_3 } else { accent })
+                                    .child(right),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(3.0))
+                            .w_full()
+                            .rounded(px(2.0))
+                            .bg(theme.surface_4)
+                            .child(
+                                div()
+                                    .h(px(3.0))
+                                    .w(gpui::relative((bar_pct / 100.0).clamp(0.0, 1.0)))
+                                    .rounded(px(2.0))
+                                    .bg(if part.enabled { accent } else { theme.surface_4 }),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let footer = if d.paused {
+            "全文检索已关闭，预热队列暂停".to_string()
+        } else if d.total == 0 {
+            "没有需要预热的文件".to_string()
+        } else if d.done >= d.total {
+            format!("全部完成 · 共 {} 个文件", d.total)
+        } else if let Some(left) = d.eta_secs {
+            format!(
+                "已完成 {} / {} · 约 {} 个/分 · 还需 {}",
+                d.done,
+                d.total,
+                d.rate_per_min,
+                fmt_left(left)
+            )
+        } else {
+            format!("已完成 {} / {} · 后台这几分钟没有推进", d.done, d.total)
+        };
+        Some(
+            div()
+                // 小框贴在活动栏右侧、预热环同一高度
+                .absolute()
+                .left(px(54.0))
+                .bottom(px(96.0))
+                .w(px(font::s(268.0)))
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(9.0))
+                .rounded(px(radius::MD))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow_lg()
+                .child(
+                    div()
+                        .text_size(font::tsize(font::SMALL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_1)
+                        .child(format!("索引预热 · {}%", d.percent)),
+                )
+                .children(rows)
+                .child(
+                    div()
+                        .text_size(font::tsize(font::SMALL - 0.5))
+                        .text_color(theme.text_3)
+                        .child(footer),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 启动动画：整窗盖一层品牌页，播完自动收起（see `render_splash`）。
@@ -672,15 +847,23 @@ impl RootView {
 
     fn start_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
+            // 4.0.9：偶尔一次 update_in 失败（窗口恰好不可更新）不能把整个心跳打死——
+            // 以前是直接 return，心跳一停，左下角提示就永远挂在那儿不消失。
+            let mut fails = 0u32;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(300))
+                    .timer(Duration::from_millis(400))
                     .await;
                 if this
                     .update_in(cx, |this, window, cx| this.on_tick(window, cx))
                     .is_err()
                 {
-                    return;
+                    fails += 1;
+                    if fails > 50 {
+                        return;
+                    }
+                } else {
+                    fails = 0;
                 }
             }
         })
@@ -696,6 +879,7 @@ impl RootView {
         self.sync_tree();
         let (items, total) = self.query(1);
         self.items = items;
+        self.items_ver = self.items_ver.wrapping_add(1);
         self.total = total;
         self.page = 1;
         self.loading = false;
@@ -714,6 +898,7 @@ impl RootView {
         let next = self.page + 1;
         let (items, total) = self.query(next);
         self.items.extend(items);
+        self.items_ver = self.items_ver.wrapping_add(1);
         self.total = total;
         self.page = next;
         cx.notify();
@@ -1363,6 +1548,27 @@ impl RootView {
     fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut dirty = false;
 
+        // 左下角提示 5 秒后自动收起（"已删除""已刷新"这类），与下面那段（旧代码留下的 3 秒）统一成 5 秒
+        if let Some((_, at)) = &self.toast {
+            if at.elapsed() >= Duration::from_secs(5) {
+                self.toast = None;
+                dirty = true;
+            }
+        }
+
+        // 鼠标停在预热环上时，每 2 秒刷新一次分项（文本文档 / PDF / 图片 OCR）
+        if self.warm_hover {
+            let stale = self
+                .warm_detail_at
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+            if stale {
+                self.warm_detail = services::warm_detail(&self.state, self.scope_path().as_deref()).ok();
+                self.warm_detail_at = Some(Instant::now());
+                dirty = true;
+            }
+        }
+
         // MWDC_QUICK=关键词：启动首帧就把快速搜索打开并填好词（仅用于截图核对）
         if let Some(keyword) = self.pending_quick.take() {
             self.quick_open = true;
@@ -1487,7 +1693,7 @@ impl RootView {
         }
 
         if let Some((_, at)) = &self.toast {
-            if at.elapsed() > Duration::from_secs(3) {
+            if at.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
                 dirty = true;
             }
@@ -2928,6 +3134,27 @@ impl RootView {
             Activity::Recent => matches!(self.entry, Entry::Folder(_)),
             _ => false,
         };
+        // 环上悬停要看剩余时间：预热用分项明细里的 ETA，扫描用「已用时长 / 已完成比例」估。
+        let warm_eta = self
+            .warm_detail
+            .as_ref()
+            .and_then(|d| d.eta_secs)
+            .map(fmt_left);
+        let warm_tip = format!(
+            "当前目录索引预热 {:.0}%{}{} · 点击重建索引",
+            warm_percent,
+            if in_scope { "" } else { "（不在扫描范围）" },
+            match &warm_eta {
+                Some(left) if warm_running => format!(" · 约剩 {left}"),
+                _ => String::new(),
+            }
+        );
+        let scan_tip = format!(
+            "扫描 {:.0}%{}{} · 点击开始扫描",
+            scan_percent,
+            if scan_running { "（进行中）" } else { "" },
+            scan_eta_text(&self.scan_state)
+        );
         // 设计文档 3.13：56px 只留图标，文字改成悬停提示，标签不再挤成两排
         div()
             .flex()
@@ -3020,23 +3247,29 @@ impl RootView {
                             scan_percent,
                             "扫描",
                             theme,
-                            format!(
-                                "扫描 {:.0}%{} · 点击开始扫描",
-                                scan_percent,
-                                if scan_running { "（进行中）" } else { "" }
-                            ),
+                            scan_tip.clone(),
                             cx.listener(|this, _, _, cx| this.start_scan(cx)),
                         ))
-                        .child(ring_item(
+                        .child(warm_ring_item(
                             "ring-warm",
                             warm_percent,
                             "预热",
                             theme,
-                            format!(
-                                "当前目录索引预热 {:.0}%{} · 点击重建索引",
-                                warm_percent,
-                                if in_scope { "" } else { "（不在扫描范围）" }
-                            ),
+                            warm_tip.clone(),
+                            cx.listener(|this, hovered: &bool, _window, cx| {
+                                // 调试模式（--warm-hover）下不让真实鼠标位置覆盖，便于截图
+                                if this.warm_hover_debug {
+                                    return;
+                                }
+                                if this.warm_hover != *hovered {
+                                    this.warm_hover = *hovered;
+                                    // 移进来先拉一次明细，别等 ticker 那 300ms
+                                    if *hovered {
+                                        this.ensure_warm_detail(cx);
+                                    }
+                                    cx.notify();
+                                }
+                            }),
                             cx.listener(|this, _, _, cx| this.refresh_current(cx)),
                         ))
                         .child({
@@ -3639,15 +3872,172 @@ impl RootView {
 
     /// 应用类型胶囊之后的条目：选「全部」照旧，选某一类只留这类文件
     /// （文件夹没有类型，只在「全部」里出现）
-    fn shown_items(&self) -> Vec<FileItem> {
+    /// 当前页要显示的文件：不筛类型时**直接借用** items，不再每帧整份 clone。
+    /// 4.0.9 之前这里每次调用都把 200～几千条记录（每条五六个 String）复制一遍，
+    /// 而渲染、分组、计数每帧都会调它，滚动时就是几百上千次分配——滚轮一顿一顿的主因之一。
+    fn shown_items(&self) -> std::borrow::Cow<'_, [FileItem]> {
         if self.chip_type == "all" {
-            return self.items.clone();
+            return std::borrow::Cow::Borrowed(&self.items[..]);
         }
-        self.items
-            .iter()
-            .filter(|i| !i.is_directory && chip_type_key(&i.extension) == self.chip_type)
-            .cloned()
-            .collect()
+        std::borrow::Cow::Owned(
+            self.items
+                .iter()
+                .filter(|i| !i.is_directory && chip_type_key(&i.extension) == self.chip_type)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    // ------------------------------------------------ 4.0.9 虚拟滚动的"排行"逻辑
+    //
+    // 三个视图都改成"按行虚拟化"：先把要显示的东西拍平成行，再交给 gpui 的 ListState，
+    // 只渲染视口内十几行。以前是每帧把整页（甚至几千条）全部建成元素，滚轮一动就重建一遍。
+
+    /// 图标模式的列数与格子宽度：两者必须一起算，分开算会一边多一列一边少一列
+    fn icon_layout(&self) -> (usize, f32) {
+        let sc = font::scale();
+        let avail = self.content_w.get() - 2.0 * 18.0 - 26.0;
+        let gap = 20.0 * sc;
+        let min_w = ICON_CELL_W * sc;
+        if avail <= min_w {
+            return (1, min_w);
+        }
+        let mut cols = ((avail + gap) / (min_w + gap)).floor().max(1.0);
+        let mut width = (avail - gap * (cols - 1.0)) / cols;
+        while width > min_w * 1.3 && cols < 40.0 {
+            cols += 1.0;
+            width = (avail - gap * (cols - 1.0)) / cols;
+        }
+        (cols as usize, width.clamp(min_w, min_w * 1.3))
+    }
+
+    fn grid_cols(&self) -> usize {
+        self.icon_layout().0.max(1)
+    }
+
+    /// 图标格子固定高度：图标盒 + 上下内距 + 一行文件名。
+    /// 虚拟滚动要求行高可预测，所以这里把高度显式钉死，和渲染时的样式保持一致。
+    fn icon_cell_height(&self, width: f32) -> f32 {
+        let icon_box = (width * 0.56).clamp(72.0, 88.0);
+        icon_box + 14.0 + 10.0 + font::s(font::SMALL) * 1.45 + 10.0
+    }
+
+    /// 瀑布流一屏能放几张卡
+    fn waterfall_cols(&self) -> usize {
+        let sc = font::scale();
+        let avail = self.content_w.get() - 2.0 * 18.0 - 26.0;
+        let gap = 12.0 * sc;
+        let card_w = CARD_W_WATERFALL * sc;
+        if avail <= card_w {
+            return 1;
+        }
+        (((avail + gap) / (card_w + gap)).floor() as usize).max(1)
+    }
+
+    /// 该文件落在哪个日期分组（今天 / 昨天 / 本周内 / 本月内 / 更早 / 时间未知）
+    fn date_label(&self, today: chrono::NaiveDate, item: &FileItem) -> &'static str {
+        item.update_time
+            .as_deref()
+            .or(item.create_time.as_deref())
+            .and_then(|raw| chrono::NaiveDate::parse_from_str(raw.split(' ').next()?, "%Y-%m-%d").ok())
+            .map(|date| {
+                let days = (today - date).num_days();
+                if days <= 0 {
+                    "今天"
+                } else if days == 1 {
+                    "昨天"
+                } else if days < 7 {
+                    "本周内"
+                } else if days < 30 {
+                    "本月内"
+                } else {
+                    "更早"
+                }
+            })
+            .unwrap_or("时间未知")
+    }
+
+    /// 把当前要显示的文件拍平成"行"：列表一行一个文件，网格/瀑布流一行若干张。
+    /// 只在数据 / 类型筛选 / 列数真的变了的时候重算，滚动与 hover 都不触发。
+    fn ensure_rows(&mut self) {
+        // 1) 类型筛选后的下标（items 变了或胶囊换了才重算）
+        if self.shown_ver != self.items_ver || self.shown_chip != self.chip_type {
+            self.shown_ids.clear();
+            if self.chip_type == "all" {
+                self.shown_ids.extend(0..self.items.len());
+            } else {
+                for (i, it) in self.items.iter().enumerate() {
+                    if !it.is_directory && chip_type_key(&it.extension) == self.chip_type {
+                        self.shown_ids.push(i);
+                    }
+                }
+            }
+            self.shown_ver = self.items_ver;
+            self.shown_chip = self.chip_type.clone();
+            self.rows_cols = 0; // 强制下面的行数重算
+        }
+
+        let n = self.shown_ids.len();
+        let rows = match self.view_mode {
+            ViewMode::List => n,
+            ViewMode::Grid => {
+                let cols = self.grid_cols();
+                if n == 0 {
+                    0
+                } else {
+                    (n + cols - 1) / cols
+                }
+            }
+            ViewMode::Waterfall => {
+                let cols = self.waterfall_cols();
+                if cols != self.rows_cols || self.wf_rows.is_empty() || self.shown_ver != self.items_ver
+                {
+                    self.rebuild_wf_rows(cols);
+                }
+                self.wf_rows.len()
+            }
+        };
+
+        if rows != self.rows || self.list_state.item_count() != rows {
+            self.rows = rows;
+            self.list_state.reset(rows);
+        }
+        self.rows_view = self.view_mode;
+        if self.view_mode != ViewMode::Waterfall {
+            self.rows_cols = self.grid_cols();
+        } else {
+            self.rows_cols = self.waterfall_cols();
+        }
+    }
+
+    /// 瀑布流拍平：分组标题一行 + 组内每 cols 张卡一行 + 末尾「加载更多」一行
+    fn rebuild_wf_rows(&mut self, cols: usize) {
+        self.wf_rows.clear();
+        let cols = cols.max(1);
+        let today = chrono::Local::now().date_naive();
+        let mut groups: Vec<(&'static str, Vec<usize>)> = Vec::new();
+        let mut last: Option<&'static str> = None;
+        for &ix in &self.shown_ids {
+            let item = &self.items[ix];
+            let label = self.date_label(today, item);
+            if last != Some(label) {
+                groups.push((label, Vec::new()));
+                last = Some(label);
+            }
+            if let Some(g) = groups.last_mut() {
+                g.1.push(ix);
+            }
+        }
+        for (label, ids) in groups {
+            let count = ids.len();
+            self.wf_rows.push(WfRow::Head(label, count));
+            for chunk in ids.chunks(cols) {
+                self.wf_rows.push(WfRow::Cards(chunk.to_vec()));
+            }
+        }
+        if self.chip_type == "all" && (self.items.len() as i64) < self.total {
+            self.wf_rows.push(WfRow::More);
+        }
     }
 
     /// 内容区标题下面那一排类型胶囊：这一页里出现过的文件类型，点一下只看这一类。
@@ -4559,131 +4949,164 @@ impl RootView {
             .child(probe)
     }
 
-    fn render_waterfall(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 4.0.9：虚拟列表骨架 = 列表本身 + 自绘滚动条 + 宽度探针。
+    /// 宽度探针必须留着：网格列数、瀑布流列数、卡片宽度全靠它回填 content_w。
+    fn list_scaffold<T: IntoElement>(
+        &self,
+        body: T,
+        state: &gpui::ListState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme;
-        let groups = self.group_by_date();
-        let handle = self.scroll_waterfall.clone();
-        let card_w = self.card_width();
-        let mut column = div()
-            .id("waterfall-scroll")
+        let slot = self.content_w.clone();
+        let entity = cx.entity();
+        let probe = gpui::canvas(
+            move |bounds, window, cx| {
+                let w = bounds.size.width.as_f32();
+                if (slot.get() - w).abs() > 1.0 {
+                    slot.set(w);
+                    let entity = entity.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = entity.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0();
+        // 自绘滚动条：ListState 给得出视口高度、最大偏移与当前偏移，画一条跟手的滑轨
+        let bar_state = state.clone();
+        let bar = widgets::mask_quad(move |window| {
+            let view = bar_state.viewport_bounds();
+            let max = bar_state.max_offset_for_scrollbar();
+            if max.y <= px(0.5) || view.size.height <= px(0.0) {
+                return;
+            }
+            let content_h = view.size.height + max.y;
+            let mut thumb = view.size.height * (view.size.height / content_h);
+            if thumb < px(32.0) {
+                thumb = px(32.0);
+            }
+            if thumb > view.size.height {
+                thumb = view.size.height;
+            }
+            let offset = -bar_state.scroll_px_offset_for_scrollbar().y;
+            let travel = view.size.height - thumb;
+            let top = if max.y > px(0.0) {
+                travel * ((offset / max.y).clamp(0.0, 1.0))
+            } else {
+                px(0.0)
+            };
+            let w = px(8.0);
+            let origin = gpui::point(
+                view.origin.x + view.size.width - w - px(3.0),
+                view.origin.y + top + px(2.0),
+            );
+            let size = gpui::size(w, (thumb - px(4.0)).max(px(24.0)));
+            window.paint_quad(gpui::quad(
+                gpui::Bounds::new(origin, size),
+                px(4.0),
+                theme.scrollbar,
+                px(0.0),
+                gpui::transparent_black(),
+                gpui::BorderStyle::default(),
+            ));
+        });
+        div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll()
-            .track_scroll(&handle)
-            .px(px(18.0))
-            .pb(px(12.0));
+            .child(body)
+            .child(bar)
+            .child(probe)
+    }
 
-        for (label, items) in groups {
-            column = column.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    // 分组标题（今天 / 昨天 / 本周内 / 本月内 / 更早）：字号放大 50%（12 → 18）、
-                    // 行高 44 并留出下方 14 的间距，让分组和下面那排图标之间有呼吸
-                    .h(px(font::s(44.0)))
-                    .mb(px(14.0))
-                    .child(
-                        div()
-                            .text_size(font::tsize(font::SMALL * 1.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_2)
-                            .child(label),
-                    )
-                    .child(widgets::pill(
-                        items.len().to_string(),
-                        theme.surface_4,
-                        theme.text_4,
-                    )),
-            );
-            let mut row = div().flex().flex_wrap().gap(px(font::s(12.0))).pb(px(18.0))
-                .items_start()
-                .content_start();
-            for item in items {
-                row = row.child(self.render_card_inner(&item, card_w, cx));
-            }
-            column = column.child(row);
-        }
-
-        // 类型胶囊在筛选时，"加载更多"没有意义（新一页未必含该类型），先收起
-        if self.chip_type == "all" && (self.items.len() as i64) < self.total {
-            column = column.child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .py(px(12.0))
-                    .child(
-                        div()
+    fn render_waterfall(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.list_state.clone();
+        let card_w = self.card_width();
+        // 4.0.9：只渲染视口内的行。分组标题一行、组内卡片按列数一行，末尾「加载更多」一行，
+        // 行数由 ensure_rows 预先拍平，滚动时不再每帧重建整页元素。
+        let body = gpui::list(
+            state.clone(),
+            cx.processor(move |this, ix: usize, _window, cx| {
+                let Some(row) = this.wf_rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                match row {
+                    WfRow::Head(label, count) => this.render_wf_head(label, *count),
+                    WfRow::More => this.render_wf_more(cx),
+                    WfRow::Cards(ids) => {
+                        let mut line = div()
                             .flex()
-                            .items_center()
-                            .h(px(font::s(28.0)))
-                            .px(px(16.0))
-                            .rounded(px(14.0))
-                            .bg(theme.surface)
-                            .border_1()
-                            .border_color(theme.line)
-                            .text_size(font::tsize(font::SMALL))
-                            .text_color(theme.text_2)
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(theme.line_strong))
-                            .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
-                            .child(format!(
-                                "加载更多（已显示 {} / {}）",
-                                self.items.len(),
-                                self.total
-                            )),
-                    ),
-            );
-        }
-        self.scroll_scaffold(column, handle, cx)
+                            .flex_wrap()
+                            .items_start()
+                            .content_start()
+                            .gap(px(font::s(12.0)))
+                            .pb(px(18.0));
+                        for &i in ids {
+                            if let Some(item) = this.items.get(i) {
+                                line = line.child(this.render_card_inner(item, card_w, cx));
+                            }
+                        }
+                        line.into_any_element()
+                    }
+                }
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.0))
+        .px(px(18.0))
+        .pb(px(12.0));
+        self.list_scaffold(body, &state, cx)
     }
 
     fn render_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let handle = self.scroll_grid.clone();
-        let cell_w = self.icon_cell_width();
-        let mut row = div()
-            .id("grid-scroll")
-            .flex()
-            .flex_wrap()
-            // items_start：换行容器默认交叉轴 stretch，卡片少时单行会被拉满整个视口，
-            // 卡片下面就会出现一大片空白；这里改成按内容高度对齐。
-            .items_start()
-            // content_start：同理，多行时 align-content 默认 stretch 会把每一行撑开，
-            // 行与行之间多出整整一张卡片高的空隙。
-            .content_start()
-            // 图标模式横向留白比卡片大一点（12 → 18），格子之间不挤，和 arke / Win11 大图标一致
-            .gap(px(font::s(20.0)))
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .track_scroll(&handle)
-            .px(px(18.0))
-            .pt(px(8.0))
-            .pb(px(16.0));
-        let shown = self.shown_items();
-        for item in &shown {
-            row = row.child(self.render_icon_cell(item, cell_w, cx));
-        }
-        self.scroll_scaffold(row, handle, cx)
+        let state = self.list_state.clone();
+        let (_, cell_w) = self.icon_layout();
+        let row_h = self.icon_cell_height(cell_w) + font::s(20.0);
+        // 4.0.9：按"行"虚拟化——每行放 cols 个格子，只渲染视口内那几行
+        let body = gpui::list(
+            state.clone(),
+            cx.processor(move |this, ix: usize, _window, cx| {
+                let (cols, cell_w) = this.icon_layout();
+                let mut line = div()
+                    .flex()
+                    .items_start()
+                    .gap(px(font::s(20.0)))
+                    .h(px(row_h))
+                    .flex_shrink_0();
+                for c in 0..cols {
+                    let Some(&i) = this.shown_ids.get(ix * cols + c) else {
+                        break;
+                    };
+                    let Some(item) = this.items.get(i) else {
+                        continue;
+                    };
+                    line = line.child(this.render_icon_cell(item, cell_w, cx));
+                }
+                line.into_any_element()
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.0))
+        .px(px(18.0))
+        .pt(px(8.0))
+        .pb(px(16.0));
+        self.list_scaffold(body, &state, cx)
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let handle = self.scroll_list.clone();
-        let mut list = div()
-            .id("list-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .track_scroll(&handle)
-            .px(px(14.0))
-            .pb(px(12.0));
+        let state = self.list_state.clone();
 
-        // 表头可点击排序：点同一列切升降序；排序箭头用 Fluent 的上下箭头图标
+        // 表头可点击排序：点同一列切升降序；排序箭头用 Fluent 的上下箭头图标。
+        // 4.0.9 起表头放在滚动区外面钉住，往下翻十几屏也还能点排序。
         let sort_key = self.sort_key.clone();
         let sort_order = self.sort_order.clone();
         let mut header = div()
@@ -4740,138 +5163,202 @@ impl RootView {
                 }))
                 .child(label);
             if active {
-                cell = cell.child(icons::icon(
-                    if sort_order == "asc" {
-                        icons::g::SORT
-                    } else {
-                        icons::g::SORT
-                    },
-                    11.0,
-                    theme.brand,
-                ));
+                cell = cell.child(icons::icon(icons::g::SORT, 11.0, theme.brand));
             }
             header = header.child(cell);
         }
-        list = list.child(header);
 
-        let shown = self.shown_items();
-        for item in &shown {
-            let selected = self.selected_id == Some(item.id);
-            let theme = self.theme;
-            let row_id = item.id;
-            let is_directory = item.is_directory;
-            let extension = item.extension.clone();
-            let file_name = item.file_name.clone();
-            let type_text = if is_directory {
-                "文件夹".to_string()
+        // 4.0.9：正文按行虚拟化，一页 200 条还是两千条，渲染成本只跟视口高度有关
+        let body = gpui::list(
+            state.clone(),
+            cx.processor(|this, ix: usize, _window, cx| {
+                let Some(&i) = this.shown_ids.get(ix) else {
+                    return div().into_any_element();
+                };
+                let Some(item) = this.items.get(i) else {
+                    return div().into_any_element();
+                };
+                this.render_list_row(item, cx).into_any_element()
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.0))
+        .px(px(14.0))
+        .pb(px(12.0));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(header)
+            .child(self.list_scaffold(body, &state, cx))
+    }
+
+    /// 列表视图的一行（4.0.9 从 render_list 的循环体里抽出来，供虚拟列表按需调用）
+    fn render_list_row(&self, item: &FileItem, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let selected = self.selected_id == Some(item.id);
+        let row_id = item.id;
+        let is_directory = item.is_directory;
+        let extension = item.extension.clone();
+        let file_name = item.file_name.clone();
+        let type_text = if is_directory {
+            "文件夹".to_string()
+        } else {
+            extension.to_uppercase()
+        };
+        let size_text = if is_directory {
+            "—".to_string()
+        } else {
+            human_size(item.file_size)
+        };
+        let time_text = human_time(item.update_time.as_deref());
+        let item = item.clone();
+        div()
+            .id(("row", row_id as usize))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            // 行高 38 + 上下 0 内距：比之前的 32 舒展，一屏仍能看 13 行
+            .h(px(font::s(38.0)))
+            .flex_shrink_0()
+            .px(px(10.0))
+            .rounded(px(radius::SM))
+            .when(selected, |s| s.bg(theme.tint_brand))
+            .cursor_pointer()
+            .hover(move |s| {
+                if selected {
+                    s
+                } else {
+                    s.bg(theme.surface_hover)
+                }
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_card(&item, window, cx)
+            }))
+            // 列表行也能拖到左侧目录树上直接移动
+            .on_drag(
+                FileDrag {
+                    ids: vec![row_id],
+                    label: file_name.clone(),
+                },
+                move |drag: &FileDrag, _offset, _window, cx| {
+                    cx.new(|_| DragGhost {
+                        label: drag.label.clone(),
+                        theme,
+                    })
+                },
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    let x: f32 = ev.position.x.into();
+                    let y: f32 = ev.position.y.into();
+                    let snapshot = this.items.iter().find(|i| i.id == row_id).cloned();
+                    if let Some(found) = snapshot {
+                        this.open_menu(&found, x, y, cx);
+                    }
+                }),
+            )
+            .child(if is_directory {
+                widgets::folder_icon(20.0).into_any_element()
             } else {
-                extension.to_uppercase()
-            };
-            let size_text = if is_directory {
-                "—".to_string()
-            } else {
-                human_size(item.file_size)
-            };
-            let time_text = human_time(item.update_time.as_deref());
-            let item = item.clone();
-            list = list.child(
+                type_icon(&extension, 20.0).into_any_element()
+            })
+            .child(
                 div()
-                    .id(("row", row_id as usize))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(font::tsize(font::BODY))
+                    .text_color(theme.text_1)
+                    .child(file_name),
+            )
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_3)
+                    .child(type_text),
+            )
+            .child(
+                div()
+                    .w(px(80.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_3)
+                    .child(size_text),
+            )
+            .child(
+                div()
+                    .w(px(108.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_4)
+                    .child(time_text),
+            )
+            .into_any_element()
+    }
+
+    /// 瀑布流分组标题（今天 / 昨天 / 本周内 / 本月内 / 更早）
+    fn render_wf_head(&self, label: &'static str, count: usize) -> AnyElement {
+        let theme = self.theme;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .h(px(font::s(44.0)))
+            .mb(px(14.0))
+            .child(
+                div()
+                    .text_size(font::tsize(font::SMALL * 1.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_2)
+                    .child(label),
+            )
+            .child(widgets::pill(
+                count.to_string(),
+                theme.surface_4,
+                theme.text_4,
+            ))
+            .into_any_element()
+    }
+
+    /// 瀑布流末尾的「加载更多」
+    fn render_wf_more(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let label = format!("加载更多（已显示 {} / {}）", self.items.len(), self.total);
+        div()
+            .flex()
+            .justify_center()
+            .py(px(12.0))
+            .child(
+                div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
-                    // 行高 38 + 上下 0 内距：比之前的 32 舒展，一屏仍能看 13 行
-                    // flex_shrink_0 必须加：否则纵向 flex 里行会被压缩，38 会被挤成 26，看着就“太密”
-                    .h(px(font::s(38.0)))
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .rounded(px(radius::SM))
-                    // 参照 arke：行本身不铺底色（原来 surface_2 铺成一条条灰带，像一格格框），
-                    // 只有选中才有淡品牌底，hover 才浮一点灰
-                    .when(selected, |s| s.bg(theme.tint_brand))
+                    .h(px(font::s(28.0)))
+                    .px(px(16.0))
+                    .rounded(px(14.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.line)
+                    .text_size(font::tsize(font::SMALL))
+                    .text_color(theme.text_2)
                     .cursor_pointer()
-                    .hover(move |s| {
-                        if selected {
-                            s
-                        } else {
-                            s.bg(theme.surface_hover)
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_card(&item, window, cx)
-                    }))
-                    // 列表行也能拖到左侧目录树上直接移动
-                    .on_drag(
-                        FileDrag {
-                            ids: vec![row_id],
-                            label: file_name.clone(),
-                        },
-                        move |drag: &FileDrag, _offset, _window, cx| {
-                            cx.new(|_| DragGhost {
-                                label: drag.label.clone(),
-                                theme,
-                            })
-                        },
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            let x: f32 = ev.position.x.into();
-                            let y: f32 = ev.position.y.into();
-                            let snapshot = this.items.iter().find(|i| i.id == row_id).cloned();
-                            if let Some(found) = snapshot {
-                                this.open_menu(&found, x, y, cx);
-                            }
-                        }),
-                    )
-                    .child(if is_directory {
-                        widgets::folder_icon(20.0).into_any_element()
-                    } else {
-                        type_icon(&extension, 20.0).into_any_element()
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(font::tsize(font::BODY))
-                            .text_color(theme.text_1)
-                            .child(file_name),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.0))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(font::tsize(font::SMALL))
-                            .text_color(theme.text_3)
-                            .child(type_text),
-                    )
-                    .child(
-                        div()
-                            .w(px(80.0))
-                            .flex_shrink_0()
-                            .text_right()
-                            .text_size(font::tsize(font::SMALL))
-                            .text_color(theme.text_3)
-                            .child(size_text),
-                    )
-                    .child(
-                        div()
-                            .w(px(108.0))
-                            .flex_shrink_0()
-                            .text_right()
-                            .text_size(font::tsize(font::SMALL))
-                            .text_color(theme.text_4)
-                            .child(time_text),
-                    ),
-            );
-        }
-        self.scroll_scaffold(list, handle, cx)
+                    .hover(move |s| s.border_color(theme.line_strong))
+                    .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
+                    .child(label),
+            )
+            .into_any_element()
     }
 
     fn render_card(&self, item: &FileItem, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5021,22 +5508,8 @@ impl RootView {
     /// 图标模式的格子宽度：网格不再画卡片框，格子可以比卡片窄（648 → 118 起），
     /// 算法照旧——按内容区宽度求列数、把余量均摊进每格，保持"最右不留一条大空白"。
     fn icon_cell_width(&self) -> f32 {
-        // 同样跟着字号缩放：图标与文件名都要一起变大，格子才装得下
-        let sc = font::scale();
-        let avail = self.content_w.get() - 2.0 * 18.0 - 26.0;
-        let gap = 20.0 * sc;
-        let min_w = ICON_CELL_W * sc;
-        if avail <= min_w {
-            return min_w;
-        }
-        let mut cols = ((avail + gap) / (min_w + gap)).floor().max(1.0);
-        let mut width = (avail - gap * (cols - 1.0)) / cols;
-        // 格子被拉得比最小宽度还宽 30% 以上就多加一列，图标不会被扯散
-        while width > min_w * 1.3 && cols < 40.0 {
-            cols += 1.0;
-            width = (avail - gap * (cols - 1.0)) / cols;
-        }
-        width.clamp(min_w, min_w * 1.3)
+        // 列数与宽度必须同源，统一由 icon_layout 算，避免一处多一列一处少一列
+        self.icon_layout().1
     }
 
     /// 图标模式（3.2）：内容区不再给每个文件套一层框，直接"图标 + 文件名"。
@@ -5114,6 +5587,8 @@ impl RootView {
             .w(px(width))
             .min_w(px(width))
             .max_w(px(width))
+            // 4.0.9：高度钉死，虚拟列表才知道一行占多高（否则每帧都要重新测量所有格子）
+            .h(px(self.icon_cell_height(width)))
             // 长文件名不能把格子撑宽：裁掉溢出，名字只在自己格子里省略
             .overflow_hidden()
             .pt(px(14.0))
@@ -5156,41 +5631,6 @@ impl RootView {
                     .child(file_name),
             )
             .tooltip(widgets::tip(tip_text, theme))
-    }
-
-    fn group_by_date(&self) -> Vec<(String, Vec<FileItem>)> {
-        let mut map: Vec<(String, Vec<FileItem>)> = Vec::new();
-        let today = chrono::Local::now().date_naive();
-        let shown = self.shown_items();
-        for item in &shown {
-            let label = item
-                .update_time
-                .as_deref()
-                .or(item.create_time.as_deref())
-                .and_then(|raw| {
-                    chrono::NaiveDate::parse_from_str(raw.split(' ').next()?, "%Y-%m-%d").ok()
-                })
-                .map(|date| {
-                    let days = (today - date).num_days();
-                    if days <= 0 {
-                        "今天".to_string()
-                    } else if days == 1 {
-                        "昨天".to_string()
-                    } else if days < 7 {
-                        "本周内".to_string()
-                    } else if days < 30 {
-                        "本月内".to_string()
-                    } else {
-                        "更早".to_string()
-                    }
-                })
-                .unwrap_or_else(|| "时间未知".to_string());
-            match map.iter_mut().find(|(k, _)| k == &label) {
-                Some((_, list)) => list.push(item.clone()),
-                None => map.push((label, vec![item.clone()])),
-            }
-        }
-        map
     }
 
     // ------------------------------------------------------------ 渲染：整理页
@@ -6968,6 +7408,7 @@ impl RootView {
         } else if section == "system" {
             let minimize = self.cfg_bool("minimizeToTray", true);
             let fulltext = self.cfg_bool("fulltextEnabled", true);
+            let fulltext_pdf = self.cfg_bool("fulltextPdf", true);
             let ocr_images = self.cfg_bool("ocrImages", false);
             let theme_seg = segmented(
                 vec![("light", "浅色"), ("dark", "暗色"), ("system", "跟随系统")],
@@ -7019,8 +7460,19 @@ impl RootView {
                         )
                         .into_any_element(),
                         widgets::setting_row(
+                            "PDF 正文索引",
+                            "用 Windows 自带 PDF 渲染 + OCR 认字，电子版和扫描版都能搜；全程本地离线，不联网、不上传；比较吃 CPU 和内存，不吃就关掉",
+                            widgets::switch(fulltext_pdf, theme, cx.listener(|this, _, _, cx| {
+                                let now = this.cfg_bool("fulltextPdf", true);
+                                this.set_cfg("fulltextPdf", serde_json::json!(!now), cx);
+                            }))
+                            .into_any_element(),
+                            theme,
+                        )
+                        .into_any_element(),
+                        widgets::setting_row(
                             "图片文字识别（OCR）",
-                            "识别截图、扫描件里的文字并建索引；要跑 OCR，比较吃 CPU，默认关闭",
+                            "识别截图、扫描件里的文字并建索引；用 Windows 自带 OCR，全程本地离线，不联网、不上传；比较吃 CPU，默认关闭",
                             widgets::switch(ocr_images, theme, cx.listener(|this, _, _, cx| {
                                 let now = this.cfg_bool("ocrImages", false);
                                 this.set_cfg("ocrImages", serde_json::json!(!now), cx);
@@ -7727,7 +8179,12 @@ impl RootView {
     }
 
     fn render_toast(&self) -> Option<AnyElement> {
-        let (text, _) = self.toast.clone()?;
+        let (text, at) = self.toast.clone()?;
+        // 渲染侧兜底：即便心跳因为某些原因没跑到，超过 5 秒也不画。
+        // 之前只靠心跳清状态，一旦心跳卡住，这条提示就会一直挂在左下角。
+        if at.elapsed() >= Duration::from_secs(5) {
+            return None;
+        }
         let theme = self.theme;
         Some(
             div()
@@ -9497,6 +9954,9 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 自动点击 id 按帧内顺序编号，必须每帧归零，否则 id 会随帧漂移、点击态丢失
         widgets::reset_click_seq();
+        // 4.0.9：进渲染前把"要显示哪些行"算好（只在数据/筛选/列数变化时真算），
+        // 后面三个视图都交给虚拟列表按需渲染可见行
+        self.ensure_rows();
         let theme = self.theme;
         let mut root = div()
             .relative()
@@ -9540,6 +10000,10 @@ impl Render for RootView {
         }
         if let Some(toast) = self.render_toast() {
             root = root.child(toast);
+        }
+        // 预热环的悬浮分项小框（文本文档 / PDF / 图片 OCR），压在 toast 之上、启动页之下
+        if let Some(pop) = self.render_warm_popover() {
+            root = root.child(pop);
         }
         // 启动动画盖在最上层：品牌页 + 标语，播完自动消失
         if let Some(splash) = self.render_splash() {
@@ -10337,6 +10801,97 @@ fn root_row(
         )
 }
 
+/// 预热环：形状与扫描环一致，多一个 hover 回调——鼠标停上来要显示分项小框（popover）。
+fn warm_ring_item(
+    id: &'static str,
+    percent: f32,
+    label: &'static str,
+    theme: Theme,
+    tip: String,
+    on_hover: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let accent = ring_color(percent, theme);
+    let dia = font::s(34.0).min(40.0);
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(dia))
+                .h(px(dia))
+                .rounded(px(dia / 2.0))
+                .when(!theme.dark, |s| s.bg(widgets::tint(accent, 0.10)))
+                .border_2()
+                .border_color(accent)
+                .cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .tooltip(widgets::tip(SharedString::from(tip), theme))
+                .on_hover(on_hover)
+                .on_click(on_click)
+                .child(
+                    div()
+                        .text_size(font::tsize(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(accent)
+                        .child(format!("{:.0}", percent)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(font::tsize(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(label),
+        )
+}
+
+/// 把剩余秒数说成人话：「40 秒」「12 分钟」「1 小时 8 分」
+fn fmt_left(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{} 秒", s.max(1))
+    } else if s < 3600 {
+        format!("{} 分钟", s / 60)
+    } else {
+        format!("{} 小时 {} 分", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// 扫描环的剩余时间：拿 started_at 与已用时长按进度线性外推。
+/// 扫描进度按目录数走，不是严格线性，所以只当"大约"看，前面加「约剩」。
+fn scan_eta_text(scan: &crate::data::models::ScanStatus) -> String {
+    if scan.status != "running" || scan.progress == 0 {
+        return String::new();
+    }
+    let Some(start) = scan.started_at.as_deref() else {
+        return String::new();
+    };
+    let Ok(start) = chrono::NaiveDateTime::parse_from_str(start, "%Y-%m-%d %H:%M:%S") else {
+        return String::new();
+    };
+    let elapsed = chrono::Local::now()
+        .naive_local()
+        .signed_duration_since(start)
+        .num_seconds();
+    if elapsed < 5 {
+        return String::new();
+    }
+    let p = scan.progress as f64 / 100.0;
+    if p <= 0.0 {
+        return String::new();
+    }
+    let left = (elapsed as f64 * (1.0 - p) / p).max(0.0) as i64;
+    format!(" · 约剩 {}", fmt_left(left))
+}
+
 /// 状态环 + 下方文字标签（扫描 / 预热），环与标签之间 4px；颜色只由完成度决定。
 fn ring_item(
     id: &'static str,
@@ -10417,6 +10972,17 @@ fn section_title(label: &'static str, theme: Theme) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.text_2)
         .child(label)
+}
+
+/// 瀑布流虚拟滚动的一行（4.0.9）：分组标题 / 一行卡片 / 末尾「加载更多」
+#[derive(Clone)]
+enum WfRow {
+    /// 分组标题（今天 / 昨天 / …）与该组文件数
+    Head(&'static str, usize),
+    /// 一行卡片：存的是 items 的下标，渲染时才去取，避免复制整条记录
+    Cards(Vec<usize>),
+    /// 「加载更多」
+    More,
 }
 
 /// 卡片宽度：瀑布与网格各一档；媒体区高度由宽度推出（2:1），所以比例恒定
