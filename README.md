@@ -32,7 +32,7 @@ Rust + GPUI 0.3 全直绘界面，没有 WebView、没有前端工程，不需�
 
 | 文件 | 说明 | 适合谁 |
 | --- | --- | --- |
-| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | 安装向导，约 22 MB | **推荐**。想要开始菜单/桌面快捷方式、想在「设置 → 应用」里正常卸载 |
+| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | 安装向导，约 8 MB | **推荐**。想要开始菜单/桌面快捷方式、想在「设置 → 应用」里正常卸载 |
 | [MWDC.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC.exe) | 绿色版单文件，约 22 MB | 免安装，放 U 盘、放任意目录双击就跑 |
 
 > 这两个链接的文件名是固定的，**永远指向最新一版**，收藏其中任意一个都能下到新版。
@@ -41,8 +41,8 @@ Rust + GPUI 0.3 全直绘界面，没有 WebView、没有前端工程，不需�
 两个文件都不需要安装 .NET、不需要 VC++ 运行时、不需要 WebView2，双击即用。
 
 安装包做的事：装到 `%LOCALAPPDATA%\Programs\MWDC`（当前用户级，**不弹 UAC**，不需要管理员），
-创建开始菜单和桌面快捷方式，写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MWDC`
-卸载项。也支持命令行：`/S` 静默安装、`/U` 卸载、`/U /S` 静默卸载。
+创建开始菜单和桌面快捷方式，写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MWDC_is1`
+卸载项。重复安装会沿用已有目录。也支持命令行：`/VERYSILENT` 静默安装、`unins000.exe` 卸载、`unins000.exe /VERYSILENT` 静默卸载。
 
 **首次运行会被 SmartScreen 拦一次**：因为没买代码签名证书，Windows 会提示「Windows 已保护你的
 电脑」。点「更多信息」→「仍要运行」即可，之后不再提示。
@@ -530,8 +530,8 @@ cargo run            # 直接编译并启动
 
 ### 打安装包
 
-安装器是自包含的 WinForms 程序，用 .NET Framework 自带的 `csc.exe` 编译，不依赖 Inno Setup / NSIS：
-主程序作为资源嵌进安装包，安装时写入用户选择的目录。
+安装器使用 Inno Setup 6.7.4 编译，需安装简体中文语言文件。
+安装器读取旧版安装位置，原地更新程序，保留用户索引与配置。
 
 ```powershell
 Copy-Item ..\Target\release\mwdc.exe ..\publish\MWDC.exe

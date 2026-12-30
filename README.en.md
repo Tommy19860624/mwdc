@@ -30,7 +30,7 @@ network, never uploads anything, and has no telemetry.**
 
 | File | What it is | Who it's for |
 | --- | --- | --- |
-| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | Installer, about 22 MB | **Recommended.** Start-menu / desktop shortcuts, proper uninstall entry in Settings → Apps |
+| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | Installer, about 8 MB | **Recommended.** Start-menu / desktop shortcuts, proper uninstall entry in Settings → Apps |
 | [MWDC.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC.exe) | Portable single exe, about 22 MB | No install. Copy anywhere or onto a USB stick and run |
 
 > Both links keep the same file name and **always point at the latest release**.
@@ -39,8 +39,8 @@ network, never uploads anything, and has no telemetry.**
 Neither file needs .NET, the VC++ runtime, or WebView2 — just double-click.
 
 The installer places the app in `%LOCALAPPDATA%\Programs\MWDC` (per-user, **no UAC prompt**),
-creates shortcuts, and registers an uninstall entry under `HKCU`. Silent install: `/S`,
-uninstall: `/U`, silent uninstall: `/U /S`.
+creates shortcuts, and registers an uninstall entry under `HKCU`. Silent install: `/VERYSILENT`,
+uninstall: `unins000.exe`, silent uninstall: `unins000.exe /VERYSILENT`.
 
 **SmartScreen will warn once on first run** (no code-signing certificate): click *More info* →
 *Run anyway*. It won't ask again.
@@ -140,7 +140,7 @@ cargo build --release
 ```
 
 The installer is produced by `.\build-setup.ps1`, which reads the version from
-`Cargo.toml` and rewrites `Setup.cs` before compiling, so the installer, the file properties and the
+`Cargo.toml` and compiles MWDC.iss using Inno Setup 6.7.4 with the Chinese Simplified language file, so the installer, the file properties and the
 window title all report the same version.
 
 Versioning: every fix bumps the last digit (4.0.0 → 4.0.1 → 4.0.2 …); the exe and the installer always
