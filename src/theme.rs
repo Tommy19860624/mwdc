@@ -5,7 +5,7 @@
 //!
 //! 这一版整体对齐 Windows 11 Fluent 口径（设计文档 3.11 / 3.11.1）：
 //! - 浅色：应用壳 #F3F3F3，卡片纯白，描边 rgba(0,0,0,0.06)，强调色 #005FB8；
-//! - 暗色：中性黑与铁灰，色相不参与（#1F1F1F / #181818 / #2A2D2E / #313131），强调色 #3794FF；
+//! - 暗色：VS Code 风格，编辑区 #1E1E1E，状态栏 #64237B；
 //! - 圆角收敛成 4 / 6 / 8 / 10 四档，控件 4、卡片 8，不再满屏 10～14 的大圆角。
 
 use gpui::{rgb, rgba, Rgba};
@@ -22,10 +22,12 @@ pub struct Theme {
 
     /// 卡片 / 面板底色
     pub surface: Rgba,
-    /// 内容区底色（比卡片深一档，卡片才浮得起来）
+    /// 内容区底色
     pub surface_2: Rgba,
-    /// 侧边栏 / 活动栏底色
-    pub surface_3: Rgba,
+    /// 顶部栏底色
+    pub chrome: Rgba,
+    pub activity_bar: Rgba,
+    pub status_bar: Rgba,
     /// 输入框、路径条、分段控件槽底
     pub surface_4: Rgba,
     /// hover 底色
@@ -78,14 +80,16 @@ impl Theme {
     pub fn light() -> Theme {
         Theme {
             dark: false,
-            // 浅色全面对齐 Win11：壳层（内容区）用 #F3F3F3 的 Mica 灰，
-            // 卡片/面板用纯白浮起来，侧栏取 #FAFAFA 的淡一档灰，层次靠描边而不是靠深色块。
+            // 浅色全面对齐 Win11：顶部栏和图标栏用 #F3F3F3，
+            // 目录面板、内容区与控件使用纯白。
             surface: rgb(0xffffff),
-            surface_2: rgb(0xf3f3f3),
-            surface_3: rgb(0xfafafa),
-            surface_4: rgb(0xf5f5f5),
+            surface_2: rgb(0xffffff),
+            chrome: rgb(0xf3f3f3),
+            activity_bar: rgb(0xf3f3f3),
+            status_bar: rgb(0xffffff),
+            surface_4: rgb(0xffffff),
             surface_hover: rgba(0x0000000a),
-            tint_neutral: rgb(0xf3f3f3),
+            tint_neutral: rgb(0xffffff),
             tint_brand: rgb(0xebf3fc),
             tint_ok: rgb(0xe9f7ee),
             tint_warn: rgb(0xfdf6e3),
@@ -118,17 +122,19 @@ impl Theme {
         }
     }
 
-    /// 暗色：中性黑与铁灰，不掺蓝（设计文档 3.11.1）
+    /// 暗色：参考 VS Code 的深灰编辑区、蓝色强调色和紫色状态栏
     pub fn dark() -> Theme {
         Theme {
             dark: true,
-            surface: rgb(0x1f1f1f),
-            surface_2: rgb(0x181818),
-            surface_3: rgb(0x1b1b1b),
-            surface_4: rgb(0x313131),
+            surface: rgb(0x1e1e1e),
+            surface_2: rgb(0x1e1e1e),
+            chrome: rgb(0x3c3c3c),
+            activity_bar: rgb(0x333333),
+            status_bar: rgb(0x64237b),
+            surface_4: rgb(0x303031),
             surface_hover: rgb(0x2a2d2e),
             tint_neutral: rgb(0x262626),
-            tint_brand: rgb(0x12324e),
+            tint_brand: rgb(0x04395e),
             tint_ok: rgb(0x16301f),
             tint_warn: rgb(0x352b12),
             tint_danger: rgb(0x3a1f1c),
@@ -136,12 +142,12 @@ impl Theme {
             line_soft: rgba(0xffffff0d),
             line_strong: rgba(0xffffff2e),
             text_1: rgb(0xd4d4d4),
-            text_2: rgb(0xbdbdbd),
-            text_3: rgb(0x9d9d9d),
-            text_4: rgb(0x7d7d7d),
-            brand: rgb(0x3794ff),
-            brand_hover: rgb(0x5aa9ff),
-            brand_weak: rgb(0x12324e),
+            text_2: rgb(0xcccccc),
+            text_3: rgb(0xaaaaaa),
+            text_4: rgb(0x919191),
+            brand: rgb(0x75aaff),
+            brand_hover: rgb(0x8cbcff),
+            brand_weak: rgb(0x264f78),
             brand_line: rgb(0x2b4c6e),
             on_brand: rgb(0x0b1a26),
             ok: rgb(0x3fb950),

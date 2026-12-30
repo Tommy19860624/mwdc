@@ -30,8 +30,8 @@ network, never uploads anything, and has no telemetry.**
 
 | File | What it is | Who it's for |
 | --- | --- | --- |
-| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | Installer, 22.37 MB | **Recommended.** Start-menu / desktop shortcuts, proper uninstall entry in Settings → Apps |
-| [MWDC.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC.exe) | Portable single exe, 22.00 MB | No install. Copy anywhere or onto a USB stick and run |
+| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | Installer, about 22 MB | **Recommended.** Start-menu / desktop shortcuts, proper uninstall entry in Settings → Apps |
+| [MWDC.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC.exe) | Portable single exe, about 22 MB | No install. Copy anywhere or onto a USB stick and run |
 
 > Both links keep the same file name and **always point at the latest release**.
 > Older versions and per-version notes are on the [Releases](https://github.com/Tommy19860624/mwdc/releases) page.
@@ -139,7 +139,7 @@ cargo build --release
 # output: target\release\mwdc.exe
 ```
 
-The installer is produced by `Target\setup\build-setup.ps1`, which reads the version from
+The installer is produced by `.\build-setup.ps1`, which reads the version from
 `Cargo.toml` and rewrites `Setup.cs` before compiling, so the installer, the file properties and the
 window title all report the same version.
 

@@ -23,17 +23,17 @@ Rust + GPUI 0.3 全直绘界面，没有 WebView、没有前端工程，不需�
 
 | 项目 | 说明 |
 | --- | --- |
-| 版本 | **4.0.15** |
+| 版本 | **4.1.0** |
 | 平台 | Windows 10 / 11 x64 |
-| 体积 | 绿色版单文件 22.00 MB，安装包 22.37 MB（含主程序） |
+| 体积 | 绿色版单文件 约 22 MB，安装包 约 22 MB（含主程序） |
 | 许可 | 软件完全免费使用；源码公开可读，不可重新打包分发（[详见文末](#十七许可)） |
 
 ## 下载
 
 | 文件 | 说明 | 适合谁 |
 | --- | --- | --- |
-| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | 安装向导，22.37 MB | **推荐**。想要开始菜单/桌面快捷方式、想在「设置 → 应用」里正常卸载 |
-| [MWDC.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC.exe) | 绿色版单文件，22.00 MB | 免安装，放 U 盘、放任意目录双击就跑 |
+| **[MWDC-Setup.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC-Setup.exe)** | 安装向导，约 22 MB | **推荐**。想要开始菜单/桌面快捷方式、想在「设置 → 应用」里正常卸载 |
+| [MWDC.exe](https://github.com/Tommy19860624/mwdc/releases/latest/download/MWDC.exe) | 绿色版单文件，约 22 MB | 免安装，放 U 盘、放任意目录双击就跑 |
 
 > 这两个链接的文件名是固定的，**永远指向最新一版**，收藏其中任意一个都能下到新版。
 > 历史版本与每个版本的改动说明在 [Releases](https://github.com/Tommy19860624/mwdc/releases)。
@@ -164,11 +164,11 @@ MWDC 的核心假设是：**你记得的往往不是路径，而是名字、时�
 
 ### 3.1 装（推荐）
 
-双击 `MWDC-Setup-4.0.15.exe` → 安装位置默认 `%LOCALAPPDATA%\Programs\MWDC`（可改）→
+双击 `MWDC-Setup-4.1.0.exe` → 安装位置默认 `%LOCALAPPDATA%\Programs\MWDC`（可改）→
 勾选「创建桌面快捷方式」「安装完成后启动 MWDC」→ 安装。
 
 装完会在开始菜单和桌面各留一个 MWDC 图标。卸载走「设置 → 应用 → 已安装的应用 → MWDC」，
-或者再运行一次安装包点「卸载」。卸载时会问你**是否一并删除索引与配置**——想保留索引就选否，
+卸载时保留本地索引与配置，
 下次重装直接沿用。
 
 ### 3.2 或者不装
@@ -531,17 +531,14 @@ cargo run            # 直接编译并启动
 ### 打安装包
 
 安装器是自包含的 WinForms 程序，用 .NET Framework 自带的 `csc.exe` 编译，不依赖 Inno Setup / NSIS：
-主程序作为资源嵌进安装包，运行时释放到临时目录再启动。
+主程序作为资源嵌进安装包，安装时写入用户选择的目录。
 
 ```powershell
-csc /target:winexe /codepage:65001 /win32icon:assets\app.ico `
-    /resource:dist\MWDC.exe,mwdc_payload.exe `
-    /out:dist\MWDC-Setup.exe Setup.cs
+Copy-Item ..\Target\release\mwdc.exe ..\publish\MWDC.exe
+.\build-setup.ps1
 ```
 
-正式发版用仓库里的打包脚本（`build-setup.ps1`）：它从 `Cargo.toml` 读版本号，改写 `Setup.cs`
-里的 `AssemblyVersion` / `FileVersion` / 界面标题版本后再编译，产物是 `MWDC-Setup-<版本>.exe`，
-安装包属性、卸载项 `DisplayVersion`、窗口标题三处版本与主程序一致。
+脚本从 Cargo.toml 读取版本号，校验主程序版本后生成 ..\publish\MWDC-Setup-<版本>.exe。
 
 版本推进规则：每完成一次修正，版本末位 +1（4.0.0 → 4.0.1 → 4.0.2…），主程序 exe 与安装包同号发布。
 

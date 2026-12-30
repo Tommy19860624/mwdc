@@ -219,8 +219,8 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
-    pub fn all() -> [ViewMode; 3] {
-        [ViewMode::Waterfall, ViewMode::List, ViewMode::Grid]
+    pub fn explorer_views() -> [ViewMode; 2] {
+        [ViewMode::List, ViewMode::Grid]
     }
 
     pub fn label(self) -> &'static str {

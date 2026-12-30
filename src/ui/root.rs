@@ -319,7 +319,7 @@ pub struct RootView {
     rows: usize,
     /// 算 rows 时用的列数与视图，列数变了（窗口拉宽 / 字号变了）就得重排
     rows_cols: usize,
-    rows_view: ViewMode,
+    rows_date_group: bool,
     /// 瀑布流的平面化计划（分组标题行 + 卡片行 + 加载更多行）
     wf_rows: Vec<WfRow>,
     /// 侧栏清单的滚动手柄：整理页几百组时右侧要出现滚动条
@@ -694,7 +694,7 @@ impl RootView {
             list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.0)),
             rows: 0,
             rows_cols: 0,
-            rows_view: view_mode,
+            rows_date_group: true,
             wf_rows: Vec::new(),
             content_w: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             status_at: Instant::now(),
@@ -2802,11 +2802,20 @@ impl RootView {
     }
 
     fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        self.view_mode = mode;
-        let _ = services::patch_config(
+        if self.view_mode == mode {
+            return;
+        }
+        if let Err(error) = services::patch_config(
             serde_json::json!({ "defaultView": mode.key() }),
             &self.state,
-        );
+        ) {
+            self.toast = Some((format!("保存失败：{error}"), Instant::now()));
+        } else {
+            self.config = services::get_config(&self.state);
+            self.view_mode = mode;
+            self.rows_cols = 0;
+            self.list_state.reset(0);
+        }
         cx.notify();
     }
 
@@ -2902,6 +2911,7 @@ impl RootView {
     /// 原来的"N 项 / 视图切换 / 刷新 / 扫描"已下沉到内容区 head 行，避免多出一条工具条。
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let search_bg = if theme.dark { gpui::rgb(0x464646) } else { theme.surface };
         let can_back = self.history_at > 0;
         let can_forward = self.history_at + 1 < self.history.len();
         // 能不能"上一级"：只有进到具体目录/分类/软件里才有意义
@@ -2919,11 +2929,9 @@ impl RootView {
             .flex()
             .items_center()
             .gap(px(0.0))
-            .h(px(font::s(38.0)))
+            .h(px(font::s(44.0)))
             .flex_shrink(0.0)
-            .bg(theme.surface)
-            .border_b_1()
-            .border_color(theme.line)
+            .bg(theme.chrome)
             // 左：logo + 软件名（这一小块也当拖动区，按住 logo 也能拖窗）
             .child(
                 div()
@@ -3001,16 +3009,16 @@ impl RootView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .h(px(font::s(28.0)))
+                    .h(px(font::s(32.0)))
                     .px(px(9.0))
                     .w(px(font::s(520.0)))
-                    .flex_shrink_0()
+                    .min_w(px(140.0))
                     .rounded(px(radius::SM))
-                    .bg(theme.surface_4)
+                    .bg(search_bg)
                     .border_1()
-                    .border_color(theme.line)
-                    .hover(move |s| s.bg(theme.surface).border_color(theme.line_strong))
-                    .child(icons::icon(icons::g::SEARCH, 13.0, theme.text_4))
+                    .border_color(if theme.dark { theme.line_strong } else { theme.line })
+                    .hover(move |s| s.bg(search_bg).border_color(theme.line_strong))
+                    .child(icons::icon(icons::g::SEARCH, 15.0, theme.text_2))
                     .child(div().flex_1().min_w(px(0.0)).child(self.keyword_input.clone()))
                     .child(
                         div()
@@ -3159,70 +3167,72 @@ impl RootView {
             .items_center()
             .gap(px(6.0))
             .flex_shrink_0()
-            .child(
-                // 视图切换：图标分段，选中段白底 + 描边
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .p(px(2.0))
-                    .rounded(px(radius::MD))
-                    .bg(theme.surface_4)
-                    .children(ViewMode::all().into_iter().map(|mode| {
-                        let active = self.view_mode == mode;
-                        let theme = self.theme;
-                        div()
-                            .id(SharedString::from(format!("view-seg-{}", mode.label())))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(font::s(24.0)))
-                            .rounded(px(radius::SM))
-                            .bg(if active { theme.surface } else { theme.surface_4 })
-                            .when(active, |s| s.border_1().border_color(theme.line))
-                            .cursor_pointer()
-                            .tooltip(widgets::tip(
-                                SharedString::from(format!("{}视图", mode.label())),
-                                theme,
-                            ))
-                            .hover(move |s| {
-                                if active {
-                                    s
-                                } else {
-                                    s.bg(theme.surface_hover)
-                                }
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_view_mode(mode, cx);
-                            }))
-                            .child(icons::icon(
-                                mode.glyph(),
-                                14.0,
-                                if active { theme.brand } else { theme.text_3 },
-                            ))
-                    }))
-                    // 段本身拿不到 hitbox：在容器上代收点击，按各段矩形分发
-                    .on_children_prepainted({
-                        let slot = self.view_seg_bounds.clone();
-                        move |bounds, _, _| slot.set(bounds.to_vec())
-                    })
-                    .on_mouse_down(MouseButton::Left, {
-                        let slot = self.view_seg_bounds.clone();
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            let rects = slot.take();
-                            let hit = rects.iter().position(|b| b.contains(&ev.position));
-                            slot.set(rects);
-                            if let Some(index) = hit {
-                                if let Some(mode) = ViewMode::all().get(index).copied() {
-                                    if this.view_mode != mode {
-                                        this.set_view_mode(mode, cx);
+            .when(self.view_mode != ViewMode::Waterfall, |bar| {
+                bar.child(
+                    // 视图切换：图标分段，选中段白底 + 描边
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(radius::MD))
+                        .bg(theme.surface_4)
+                        .children(ViewMode::explorer_views().into_iter().map(|mode| {
+                            let active = self.view_mode == mode;
+                            let theme = self.theme;
+                            div()
+                                .id(SharedString::from(format!("view-seg-{}", mode.label())))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(28.0))
+                                .h(px(font::s(24.0)))
+                                .rounded(px(radius::SM))
+                                .bg(if active { theme.surface } else { theme.surface_4 })
+                                .when(active, |s| s.border_1().border_color(theme.line))
+                                .cursor_pointer()
+                                .tooltip(widgets::tip(
+                                    SharedString::from(format!("{}视图", mode.label())),
+                                    theme,
+                                ))
+                                .hover(move |s| {
+                                    if active {
+                                        s
+                                    } else {
+                                        s.bg(theme.surface_hover)
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_view_mode(mode, cx);
+                                }))
+                                .child(icons::icon(
+                                    mode.glyph(),
+                                    14.0,
+                                    if active { theme.brand } else { theme.text_3 },
+                                ))
+                        }))
+                        // 段本身拿不到 hitbox：在容器上代收点击，按各段矩形分发
+                        .on_children_prepainted({
+                            let slot = self.view_seg_bounds.clone();
+                            move |bounds, _, _| slot.set(bounds.to_vec())
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let slot = self.view_seg_bounds.clone();
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                let rects = slot.take();
+                                let hit = rects.iter().position(|b| b.contains(&ev.position));
+                                slot.set(rects);
+                                if let Some(index) = hit {
+                                    if let Some(mode) = ViewMode::explorer_views().get(index).copied() {
+                                        if this.view_mode != mode {
+                                            this.set_view_mode(mode, cx);
+                                        }
                                     }
                                 }
-                            }
-                        })
-                    }),
-            )
+                            })
+                        }),
+                )
+            })
             .child(widgets::icon_button(
                 icons::g::REFRESH,
                 28.0,
@@ -3313,14 +3323,12 @@ impl RootView {
             .flex()
             .flex_col()
             .items_center()
-            .w(px(48.0))
+            .w(px(RAIL_W))
             .h_full()
             .flex_shrink_0()
             .py(px(8.0))
             .gap(px(4.0))
-            .bg(theme.surface_3)
-            .border_r_1()
-            .border_color(theme.line)
+            .bg(theme.activity_bar)
             .children(Activity::all().into_iter().map(|activity| {
                 let active = self.activity == activity;
                 let theme = self.theme;
@@ -3333,7 +3341,7 @@ impl RootView {
                     .w(px(40.0))
                     .h(px(font::s(40.0)))
                     .rounded(px(radius::MD))
-                    .bg(if active { theme.tint_brand } else { theme.surface_3 })
+                    .bg(if active { theme.tint_brand } else { theme.activity_bar })
                     .cursor_pointer()
                     .hover(move |s| {
                         if active {
@@ -3607,7 +3615,7 @@ impl RootView {
                             .h(px(font::s(32.0)))
                             .px(px(8.0))
                             .rounded(px(radius::SM))
-                            .bg(if active { theme.tint_brand } else { theme.surface_3 })
+                            .bg(if active { theme.tint_brand } else { theme.surface_2 })
                             .cursor_pointer()
                             .hover(move |s| {
                                 if active {
@@ -3679,7 +3687,7 @@ impl RootView {
                     .px(px(8.0))
                     .pt(px(6.0))
                     .pb(px(6.0))
-                    .bg(theme.surface_3);
+                    .bg(theme.surface_2);
                 for (key, label) in organize_type_options() {
                     let active = self.organize_type == key;
                     let pick = key.to_string();
@@ -3827,9 +3835,7 @@ impl RootView {
             .w(px(self.sidebar_w.get()))
             .h_full()
             .flex_shrink_0()
-            .bg(theme.surface_3)
-            .border_r_1()
-            .border_color(theme.line)
+            .bg(theme.surface_2)
             .child(
                 div()
                     .flex()
@@ -4143,8 +4149,12 @@ impl RootView {
             }
             ViewMode::Waterfall => {
                 let cols = self.waterfall_cols();
-                if cols != self.rows_cols || self.wf_rows.is_empty() || self.shown_ver != self.items_ver
+                let date_group = self.cfg_bool("dateGroup", true);
+                if cols != self.rows_cols
+                    || self.wf_rows.is_empty()
+                    || date_group != self.rows_date_group
                 {
+                    self.rows_date_group = date_group;
                     self.rebuild_wf_rows(cols);
                 }
                 self.wf_rows.len()
@@ -4155,7 +4165,6 @@ impl RootView {
             self.rows = rows;
             self.list_state.reset(rows);
         }
-        self.rows_view = self.view_mode;
         if self.view_mode != ViewMode::Waterfall {
             self.rows_cols = self.grid_cols();
         } else {
@@ -4172,7 +4181,11 @@ impl RootView {
         let mut last: Option<&'static str> = None;
         for &ix in &self.shown_ids {
             let item = &self.items[ix];
-            let label = self.date_label(today, item);
+            let label = if self.rows_date_group {
+                self.date_label(today, item)
+            } else {
+                ""
+            };
             if last != Some(label) {
                 groups.push((label, Vec::new()));
                 last = Some(label);
@@ -4183,7 +4196,9 @@ impl RootView {
         }
         for (label, ids) in groups {
             let count = ids.len();
-            self.wf_rows.push(WfRow::Head(label, count));
+            if self.rows_date_group {
+                self.wf_rows.push(WfRow::Head(label, count));
+            }
             for chunk in ids.chunks(cols) {
                 self.wf_rows.push(WfRow::Cards(chunk.to_vec()));
             }
@@ -4341,7 +4356,11 @@ impl RootView {
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .bg(theme.surface_2)
+            .bg(if self.view_mode == ViewMode::Waterfall {
+                theme.surface_2
+            } else {
+                theme.surface
+            })
             .child(head)
             .child(self.render_history_strip(cx))
             .child(cols)
@@ -4439,7 +4458,7 @@ impl RootView {
                                     .rounded(px(radius::SM))
                                     .cursor_pointer()
                                     .tooltip(widgets::tip(SharedString::from("删除这条记录"), theme))
-                                    .hover(move |s| s.bg(theme.surface_3))
+                                    .hover(move |s| s.bg(theme.surface_hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_search_history(index, cx)
                                     }))
@@ -4704,7 +4723,7 @@ impl RootView {
                                 SharedString::from("看命中上下文：命中段前后各 3 段"),
                                 theme,
                             ))
-                            .hover(move |s| s.bg(theme.surface_3))
+                            .hover(move |s| s.bg(theme.surface_hover))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.quick_tab = 1;
@@ -4938,7 +4957,7 @@ impl RootView {
                     .items_center()
                     .justify_center()
                     .rounded(px(radius::SM))
-                    .bg(theme.surface_3)
+                    .bg(theme.surface_2)
                     .cursor_pointer()
                     .child(icons::icon(icons::g::CLOSE, 11.0, theme.text_4))
                     .into_any_element()
@@ -5270,6 +5289,12 @@ impl RootView {
         };
 
         // 底部路径条：面包屑（每段可点回上级），右侧状态。设计文档 3.14
+        let (status_label, status_text, status_hint) = if theme.dark {
+            let white = gpui::rgb(0xffffff);
+            (white, white, white)
+        } else {
+            (theme.text_2, theme.text_3, theme.text_4)
+        };
         let mut crumbs = div().flex().items_center().gap(px(2.0)).overflow_hidden();
         let raw = self.entry_path();
         if !raw.is_empty() && raw.contains('\\') {
@@ -5289,7 +5314,7 @@ impl RootView {
                         .items_center()
                         .rounded(px(radius::SM))
                         .text_size(font::tsize(font::CAPTION))
-                        .text_color(if active { theme.text_2 } else { theme.text_3 })
+                        .text_color(if active { status_label } else { status_text })
                         .cursor_pointer()
                         .tooltip(widgets::tip(
                             SharedString::from(format!("跳到 {part}")),
@@ -5305,7 +5330,7 @@ impl RootView {
                     crumbs = crumbs.child(icons::icon(
                         icons::g::CHEVRON_RIGHT,
                         9.0,
-                        theme.text_4,
+                        status_hint,
                     ));
                 }
             }
@@ -5313,7 +5338,7 @@ impl RootView {
             crumbs = crumbs.child(
                 div()
                     .text_size(font::tsize(font::CAPTION))
-                    .text_color(theme.text_3)
+                    .text_color(status_text)
                     .child(raw),
             );
         }
@@ -5326,7 +5351,7 @@ impl RootView {
             .h(px(font::s(26.0)))
             .px(px(12.0))
             .flex_shrink_0()
-            .bg(theme.surface_3)
+            .bg(theme.status_bar)
             .border_t_1()
             .border_color(theme.line)
             .child(crumbs)
@@ -5337,8 +5362,8 @@ impl RootView {
                     .gap(px(6.0))
                     .flex_shrink_0()
                     .text_size(font::tsize(font::CAPTION))
-                    .text_color(theme.text_4)
-                    .child(icons::icon(icons::g::INFO, 11.0, theme.text_4))
+                    .text_color(status_hint)
+                    .child(icons::icon(icons::g::INFO, 11.0, status_hint))
                     .child(if is_organize {
                         // 整理页没有分页，底部说明按"组"计数
                         format!(
@@ -5416,7 +5441,7 @@ impl RootView {
             .flex_shrink_0()
             .py(px(8.0))
             .px(px(6.0))
-            .bg(theme.surface_3)
+            .bg(theme.surface_2)
             .border_r_1()
             .border_color(theme.line)
             .overflow_y_scroll();
@@ -5795,9 +5820,8 @@ impl RootView {
             .px(px(24.0))
             .border_b_1()
             .border_color(theme.line)
-            .text_size(font::tsize(font::CAPTION))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_4)
+            .text_size(font::tsize(font::SMALL))
+            .text_color(theme.text_2)
             .child(div().w(px(20.0)));
         for (label, key, width, align_right) in [
             ("名称", "name", 0.0f32, false),
@@ -5811,7 +5835,7 @@ impl RootView {
                 .flex()
                 .items_center()
                 .gap(px(3.0))
-                .text_color(if active { theme.brand } else { theme.text_4 });
+                .text_color(if active { theme.brand } else { theme.text_2 });
             let cell = if width > 0.0 {
                 if align_right {
                     cell.w(px(width)).justify_end()
@@ -5902,11 +5926,13 @@ impl RootView {
             // 后面三列跟着往左跑，和表头完全对不上。
             .w_full()
             // 行高 38 + 上下 0 内距：比之前的 32 舒展，一屏仍能看 13 行
-            .h(px(font::s(38.0)))
+            .h(px(font::s(32.0)))
             .flex_shrink_0()
             .px(px(10.0))
             .rounded(px(radius::SM))
-            .when(selected, |s| s.bg(theme.tint_brand))
+            .when(selected, |s| {
+                s.bg(theme.tint_brand).border_1().border_color(theme.brand_line)
+            })
             .cursor_pointer()
             .hover(move |s| {
                 if selected {
@@ -6914,7 +6940,7 @@ impl RootView {
                         .pl(px(8.0))
                         .pr(px(5.0))
                         .rounded(px(radius::SM))
-                        .bg(theme.surface_3)
+                        .bg(theme.surface_2)
                         .text_size(font::tsize(font::CAPTION))
                         .text_color(theme.text_2)
                         .cursor_pointer()
@@ -7283,7 +7309,7 @@ impl RootView {
                 )
                 .into_any_element()
         } else if section == "views" {
-            let default_view = self.cfg_str("defaultView", "waterfall");
+            let cards = self.view_mode == ViewMode::Waterfall;
             let page_size = self.cfg_i64("pageSize", 120);
             let click_enabled = self.cfg_bool("singleClickEnabled", true);
             let click_action = self.cfg_str("singleClickAction", "detail");
@@ -7293,22 +7319,17 @@ impl RootView {
             let quick_limit = self.cfg_i64("quickLimit", 30).clamp(5, 500);
 
             let view_seg = segmented(
-                vec![
-                    ("waterfall", "瀑布"),
-                    ("list", "列表"),
-                    ("grid", "图标"),
-                ],
-                &default_view,
+                vec![("cards", "卡片模式"), ("explorer", "资源管理器模式")],
+                if cards { "cards" } else { "explorer" },
                 theme,
                 cx,
                 |this, key, cx| {
-                    let mode = match key {
-                        "list" => ViewMode::List,
-                        "grid" => ViewMode::Grid,
-                        _ => ViewMode::Waterfall,
+                    let mode = if key == "cards" {
+                        ViewMode::Waterfall
+                    } else {
+                        ViewMode::List
                     };
-                    this.view_mode = mode;
-                    this.set_cfg("defaultView", serde_json::json!(key), cx);
+                    this.set_view_mode(mode, cx);
                 },
             );
             let size_seg = segmented(
@@ -7363,8 +7384,8 @@ impl RootView {
                     theme,
                     vec![
                         widgets::setting_row(
-                            "默认视图",
-                            "进入列表页时的初始呈现方式",
+                            "文件浏览模式",
+                            "卡片显示预览和文件信息，资源管理器支持详细列表和图标",
                             view_seg,
                             theme,
                         )
@@ -7385,7 +7406,7 @@ impl RootView {
                         .into_any_element(),
                         widgets::setting_row(
                             "按日期分组",
-                            "瀑布视图按今天 / 昨天 / 本周分组显示",
+                            "卡片模式按今天 / 昨天 / 本周分组显示",
                             widgets::switch(date_group, theme, cx.listener(|this, _, _, cx| {
                                 let now = this.cfg_bool("dateGroup", true);
                                 this.set_cfg("dateGroup", serde_json::json!(!now), cx);
@@ -8597,7 +8618,7 @@ impl RootView {
                     (
                         None,
                         "换一种看法",
-                        "右上角三个小按钮切换瀑布流 / 网格 / 列表，选哪个下次打开还是哪个。",
+                        "在设置的视图页选择卡片模式或资源管理器模式。资源管理器模式下可在右上角切换列表和图标。",
                     ),
                 ],
                 shots: vec![],
@@ -9330,7 +9351,7 @@ impl RootView {
                             .h(px(font::s(32.0)))
                             .px(px(10.0))
                             .rounded(px(radius::SM))
-                            .bg(theme.surface_3)
+                            .bg(theme.surface_2)
                             .text_size(font::tsize(font::BODY))
                             .text_color(theme.text_1)
                             .cursor_pointer()
@@ -9386,7 +9407,7 @@ impl RootView {
                             .h(px(font::s(32.0)))
                             .px(px(10.0))
                             .rounded(px(radius::SM))
-                            .bg(theme.surface_3)
+                            .bg(theme.surface_2)
                             .text_size(font::tsize(font::BODY))
                             .text_color(theme.text_1)
                             .cursor_pointer()
@@ -9634,7 +9655,7 @@ impl RootView {
                             .rounded(px(radius::SM))
                             .border_l_2()
                             .border_color(if hit { theme.brand } else { theme.line })
-                            .bg(if hit { theme.tint_brand } else { theme.surface_3 })
+                            .bg(if hit { theme.tint_brand } else { theme.surface_2 })
                             .text_size(font::tsize(font::SMALL))
                             .line_height(px(font::s(19.0)))
                             .text_color(if hit { theme.text_1 } else { theme.text_2 })
@@ -10075,7 +10096,7 @@ impl RootView {
             .w(px(self.tree_w.get()))
             .flex_shrink_0()
             .h_full()
-            .bg(theme.surface_3)
+            .bg(theme.surface_2)
             .border_r_1()
             .border_color(theme.line)
             // 右边界同样可拖：最小 232（出厂宽度），最宽 3 倍
@@ -10174,7 +10195,7 @@ impl RootView {
                 } else if active {
                     theme.tint_brand
                 } else {
-                    theme.surface_3
+                    theme.surface_2
                 })
                 .when(dropping, |s| s.border_1().border_color(theme.brand))
                 .hover(move |s| {
@@ -10473,7 +10494,21 @@ impl Render for RootView {
                     } else {
                         self.render_sidebar(cx).into_any_element()
                     })
-                    .child(self.render_content(cx).into_any_element())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .mr(px(8.0))
+                            .mb(px(8.0))
+                            .rounded(px(radius::LG))
+                            .border_1()
+                            .border_color(theme.line)
+                            .overflow_hidden()
+                            .bg(theme.surface)
+                            .child(self.render_content(cx)),
+                    )
                     .child(if self.detail_visible
                         && self.selected_id.is_some()
                         && self.detail.is_some()
@@ -10672,7 +10707,7 @@ fn nav_row_type(
         .pl(px(29.0))
         .pr(px(8.0))
         .rounded(px(radius::SM))
-        .bg(if active { theme.tint_brand } else { theme.surface_3 })
+        .bg(if active { theme.tint_brand } else { theme.surface_2 })
         .cursor_pointer()
         .hover(move |s| if active { s } else { s.bg(hover_bg) })
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
@@ -10717,7 +10752,7 @@ fn nav_row_inner(
         .h(px(font::s(32.0)))
         .px(px(8.0))
         .rounded(px(radius::SM))
-        .bg(if active { theme.tint_brand } else { theme.surface_3 })
+        .bg(if active { theme.tint_brand } else { theme.surface_2 })
         .cursor_pointer()
         .tooltip(widgets::tip(tip_text, theme))
         .hover(move |s| {
@@ -11065,7 +11100,7 @@ fn organize_group_row(
         .pl(px(10.0))
         .pr(px(6.0))
         .rounded(px(radius::SM))
-        .bg(if active { theme.tint_brand } else { theme.surface_3 })
+        .bg(if active { theme.tint_brand } else { theme.surface_2 })
         .cursor_pointer()
         .hover(move |s| if active { s } else { s.bg(hover_bg) })
         .tooltip(widgets::tip(tip_text, theme))
@@ -11136,7 +11171,7 @@ fn known_row(
         .pl(px(29.0))
         .pr(px(8.0))
         .rounded(px(radius::SM))
-        .bg(if active { theme.tint_brand } else { theme.surface_3 })
+        .bg(if active { theme.tint_brand } else { theme.surface_2 })
         .cursor_pointer()
         .hover(move |s| if active { s } else { s.bg(hover_bg) })
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -11253,7 +11288,7 @@ fn root_row(
         .h(px(font::s(32.0)))
         .px(px(8.0))
         .rounded(px(radius::SM))
-        .bg(if active { theme.tint_brand } else { theme.surface_3 })
+        .bg(if active { theme.tint_brand } else { theme.surface_2 })
         .cursor_pointer()
         .hover(move |s| if active { s } else { s.bg(theme.surface_hover) })
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -11483,8 +11518,8 @@ const CARD_W_WATERFALL: f32 = 150.0;
 const CARD_W_GRID: f32 = 150.0;
 /// 图标模式格子的最小宽度（3.2 起网格不再画卡片框，格子可以更窄更密）
 const ICON_CELL_W: f32 = 132.0;
-/// 活动栏宽度（48），侧栏/目录树的拖拽按它算左边界
-const RAIL_W: f32 = 48.0;
+/// 活动栏宽度（56），侧栏/目录树的拖拽按它算左边界
+const RAIL_W: f32 = 56.0;
 /// 侧栏出厂宽度（也就是可拖范围的下限），上限是它的 3 倍
 const SIDEBAR_W: f32 = 236.0;
 const SIDEBAR_W_MAX: f32 = SIDEBAR_W * 3.0;
